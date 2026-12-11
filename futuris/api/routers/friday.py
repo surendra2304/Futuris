@@ -1,7 +1,8 @@
 import asyncio
 import hmac
 import time
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
+UTC = timezone.utc  # 3.11+ name: datetime.UTC is timezone.utc
 from typing import Any, Literal
 from uuid import UUID, uuid4
 
@@ -12,6 +13,7 @@ from sqlalchemy.exc import IntegrityError, OperationalError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from futuris.api.deps import get_db_session, get_event_repo, get_outcome_repo
+from futuris.connectors.provenance import DataProvenance, resolve_provenance
 from futuris.core.enums import (
     EvidenceClass,
     ForecastEventType,
@@ -33,6 +35,17 @@ from futuris.infra.auth import AuthUser
 from futuris.infra.config import settings
 from futuris.infra.logging import get_logger
 from futuris.infra.research_context import fetch_research_reports, finding_labels
+from futuris.models.adapters import (
+    STATSFORECAST_AVAILABLE,
+    STATSFORECAST_IMPORT_ERROR,
+    StatsForecastUnavailableError,
+)
+from futuris.presentation.uncertainty import (
+    blocked_presentation,
+    forecast_presentation,
+    horizon_text,
+    scenario_presentation,
+)
 from futuris.scenarios.engine import ScenarioEngine
 from futuris.scenarios.spec import ScenarioSpec
 from futuris.storage.models import ForecastModel
@@ -189,6 +202,15 @@ class FridayForecastResponse(BaseModel):
     friday_request_id: str
     prediction: PredictionPayload
     confidence: str
+    # TASK-FUT-008: the delegation response previously dropped the forecast's
+    # horizon entirely and left the method as the opaque ``model_used`` label
+    # ("seasonal_naive@v1:c8f93a"), with no statement of what level the range
+    # is or whether calibration was ever measured. ``horizon`` and
+    # ``presentation`` carry those three things in plain language on every
+    # response — including the BLOCKED ones, where the presentation states
+    # plainly that no forecast was computed.
+    horizon: str = ""
+    presentation: dict[str, Any] = Field(default_factory=dict)
     status: str = "COMPLETED"
     calibration_score: float
     calibration_metrics: dict[str, Any] = Field(default_factory=dict)
@@ -283,11 +305,24 @@ class FridayScenarioRequest(BaseModel):
 class FridayScenarioResponse(BaseModel):
     scenario_id: UUID
     divergent_prediction: float
-    probability_outcome: float
+    # TASK-FUT-002: the scenario engine does not recompute a probability, so
+    # this carries the BASE forecast's probability verbatim -- or None when
+    # the base forecast has none. It previously substituted 0.5 (or a flat
+    # 0.85 above a delta threshold), neither of which was ever computed.
+    probability_outcome: float | None
     risk_assessment: str
     comparison_to_baseline: dict[str, Any]
     assumptions: list[str] = Field(default_factory=list)
     scenario_spec: dict[str, Any] = Field(default_factory=dict)
+    # TASK-FUT-002: a scenario is a transform of its base forecast, so it
+    # inherits the base forecast's provenance; the label must travel.
+    evidence_class: EvidenceClass = EvidenceClass.SYNTHETIC
+    evidence_source: str | None = None
+    # TASK-FUT-008: plain-language presentation — the base forecast's horizon,
+    # the propagation method, the sampled spread, and an explicit statement
+    # that the risk label is sized off the delta (not a recomputed
+    # probability) and that the probability was carried over unchanged.
+    presentation: dict[str, Any] = Field(default_factory=dict)
     prediction_is_not_authorization: bool = True
     executable_commands: list[str] = Field(default_factory=list)
 
@@ -311,7 +346,10 @@ class FridayScenarioResponse(BaseModel):
 class FridayCalibrationReport(BaseModel):
     overall_ece: float
     per_target_type_calibration: dict[str, float]
-    trend: Literal["improving", "degrading", "stable"]
+    # "unmeasured" covers both no resolved pairs at all and samples too
+    # thin to split into older/recent halves; a trend is a claim about
+    # measured history and is not asserted without one.
+    trend: Literal["improving", "degrading", "stable", "unmeasured"]
     recent_accuracy_summary: dict[str, Any]
 
 
@@ -327,22 +365,53 @@ def _friday_forecast_response(
     req: FridayForecastRequest, forecast: Any
 ) -> FridayForecastResponse:
     """Build the delegation response for a forecast (fresh or replayed)."""
-    prob = forecast.probability or 0.5
+    # TASK-FUT-002: carry the forecast's probability exactly as stored.
+    # When it is None the distribution simply has no exceedance key -- the
+    # previous code substituted 0.5, an invented coin-flip presented as a
+    # model output.
+    prob = forecast.probability
     prob_dist = forecast.predictive_distribution or {
-        "exceedance_probability": prob,
         "p10": forecast.range_lower,
         "p50": forecast.prediction,
         "p90": forecast.range_upper,
     }
+    if prob is not None and "exceedance_probability" not in prob_dist:
+        prob_dist = {**prob_dist, "exceedance_probability": prob}
     drivers = [
         DriverItem(
             metric=d.name,
             correlation=d.strength if d.direction == "increases_risk" else -d.strength,
-            lead_time="2h (lag-2 peak)" if d.leading_or_lagging == "leading" else "0h (concurrent)",
+            # TASK-FUT-002: the Driver record carries no measured lag, so a
+            # leading driver is labelled leading WITHOUT a specific hour
+            # figure -- the previous "2h (lag-2 peak)" was hardcoded for
+            # every leading driver regardless of the data.
+            lead_time=(
+                "leading (lag not measured)"
+                if d.leading_or_lagging == "leading"
+                else "lagging (lag not measured)"
+                if d.leading_or_lagging == "lagging"
+                else "0h (concurrent)"
+            ),
         )
         for d in forecast.drivers
     ]
     cal_score, cal_metrics = _honest_calibration(forecast)
+    # TASK-FUT-008: attach the plain-language presentation (horizon, honestly
+    # named method, level-labelled range, measured-or-unmeasured calibration).
+    presentation = forecast_presentation(
+        target=forecast.target,
+        horizon=getattr(forecast, "horizon", None) or req.horizon,
+        prediction=forecast.prediction,
+        range_lower=forecast.range_lower,
+        range_upper=forecast.range_upper,
+        probability=prob,
+        confidence=forecast.confidence,
+        model_version=forecast.model_version,
+        calibration_metrics=cal_metrics,
+        evidence_class=getattr(forecast, "evidence_class", None)
+        or EvidenceClass.SYNTHETIC,
+        statsforecast_available=STATSFORECAST_AVAILABLE,
+    )
     return FridayForecastResponse(
         futuris_forecast_id=forecast.forecast_id,
         friday_request_id=req.friday_request_id,
@@ -352,6 +421,8 @@ def _friday_forecast_response(
             upper_bound=forecast.range_upper,
             probability_distribution=prob_dist,
         ),
+        horizon=presentation["horizon_text"],
+        presentation=presentation,
         confidence=forecast.confidence.value.upper(),
         status=forecast.status.value,
         calibration_score=cal_score,
@@ -367,6 +438,73 @@ def _friday_forecast_response(
         else "no_evidence_frozen",
         model_used=forecast.model_version,
         drivers_identified=drivers,
+        # TASK-REL-018: serve the forecast's REAL provenance. These fields
+        # previously never left the schema defaults (evidence_class stayed
+        # "synthetic" and evidence_source stayed null no matter what data
+        # actually fed the forecast), so the payload could neither prove a
+        # real source nor plainly admit a synthetic one.
+        evidence_class=getattr(forecast, "evidence_class", None) or EvidenceClass.SYNTHETIC,
+        evidence_source=getattr(forecast, "evidence_source", None),
+    )
+
+
+def _statsforecast_blocked_response(
+    req: FridayForecastRequest,
+    provenance: DataProvenance,
+    detail: str,
+) -> FridayForecastResponse:
+    """Explicit degraded answer when the model backend cannot run at all.
+
+    TASK-REL-018: a missing statsforecast backend must surface as BLOCKED
+    with the reason named -- never as a flat-line mock dressed as a forecast
+    (the pre-fix behaviour in production, where the declared dependency was
+    absent from the fleet environment). The response still carries the
+    provenance of the input the forecast WOULD have used.
+    """
+    return FridayForecastResponse(
+        futuris_forecast_id=uuid4(),
+        friday_request_id=req.friday_request_id,
+        prediction=PredictionPayload(
+            point_estimate=0.0,
+            lower_bound=0.0,
+            upper_bound=0.0,
+            probability_distribution={"exceedance_probability": 0.0},
+        ),
+        # TASK-FUT-008: even a refusal carries the horizon and a plain
+        # statement that no forecast was computed.
+        horizon=horizon_text(req.horizon),
+        presentation=blocked_presentation(
+            target=req.target,
+            horizon=req.horizon,
+            reason=(
+                "The statsforecast model backend is unavailable in this "
+                "deployment, so no forecast was computed."
+            ),
+        ),
+        confidence="INSUFFICIENT_DATA",
+        status="BLOCKED",
+        calibration_score=0.0,
+        calibration_metrics={"error": "statsforecast_unavailable", "detail": detail},
+        predictive_distribution={},
+        intervals={},
+        model_metadata={
+            "blocked_reason": "statsforecast_unavailable",
+            "detail": detail,
+            "data_connector": provenance.connector,
+            "data_synthetic": provenance.synthetic,
+        },
+        prediction_is_not_authorization=True,
+        executable_commands=[],
+        assumptions=[
+            "BLOCKED: the statsforecast model backend is unavailable in this "
+            "deployment, so no forecast was computed. Any number here would "
+            "be fabricated; Futuris refuses to serve one."
+        ],
+        evidence_snapshot_id="statsforecast_unavailable_no_forecast",
+        model_used="none",
+        drivers_identified=[],
+        evidence_class=provenance.evidence_class,
+        evidence_source=provenance.describe(),
     )
 
 
@@ -436,6 +574,12 @@ async def delegate_forecast(
                     upper_bound=0.0,
                     probability_distribution={"exceedance_probability": 0.0},
                 ),
+                horizon=horizon_text(req.horizon),
+                presentation=blocked_presentation(
+                    target=req.target,
+                    horizon=req.horizon,
+                    reason=f"Telemetry is stale and was refused. {e}",
+                ),
                 confidence="INSUFFICIENT_DATA",
                 status="BLOCKED",
                 calibration_score=0.0,
@@ -449,6 +593,8 @@ async def delegate_forecast(
                 evidence_snapshot_id="stale_telemetry_refused",
                 model_used="none",
                 drivers_identified=[],
+                evidence_class=EvidenceClass.SYNTHETIC,
+                evidence_source="caller-supplied telemetry_data in the FRIDAY delegation payload",
             )
         except InsufficientDataError as e:
             return FridayForecastResponse(
@@ -459,6 +605,12 @@ async def delegate_forecast(
                     lower_bound=0.0,
                     upper_bound=0.0,
                     probability_distribution={"exceedance_probability": 0.0},
+                ),
+                horizon=horizon_text(req.horizon),
+                presentation=blocked_presentation(
+                    target=req.target,
+                    horizon=req.horizon,
+                    reason=f"There is not enough data to forecast from. {e}",
                 ),
                 confidence="INSUFFICIENT_DATA",
                 status="INSUFFICIENT_DATA",
@@ -473,6 +625,8 @@ async def delegate_forecast(
                 evidence_snapshot_id="insufficient_data_refused",
                 model_used="none",
                 drivers_identified=[],
+                evidence_class=EvidenceClass.SYNTHETIC,
+                evidence_source="caller-supplied telemetry_data in the FRIDAY delegation payload",
             )
 
     # 3. Research enrichment and pipeline run
@@ -486,12 +640,33 @@ async def delegate_forecast(
     pipeline = ForecastingPipeline()
     now = datetime.now(UTC)
 
-    result = await pipeline.run(
-        target=req.target,
-        as_of=now,
-        horizon=h_delta,
-        lookback_days=14,
-    )
+    # TASK-REL-018: if the statsforecast backend cannot run, say so plainly
+    # instead of spending a minute of CPU to arrive at the same refusal --
+    # and never substitute a mock forecast (see adapters.py).
+    input_provenance = resolve_provenance(pipeline.ingestion.connector, [])
+    if not STATSFORECAST_AVAILABLE:
+        logger.warning(
+            "friday_forecast_blocked_statsforecast_unavailable",
+            target=req.target,
+            detail=STATSFORECAST_IMPORT_ERROR,
+        )
+        return _statsforecast_blocked_response(
+            req, input_provenance, STATSFORECAST_IMPORT_ERROR or "import failed"
+        )
+    try:
+        result = await pipeline.run(
+            target=req.target,
+            as_of=now,
+            horizon=h_delta,
+            lookback_days=14,
+        )
+    except StatsForecastUnavailableError as exc:
+        logger.warning(
+            "friday_forecast_blocked_statsforecast_unavailable",
+            target=req.target,
+            detail=str(exc),
+        )
+        return _statsforecast_blocked_response(req, input_provenance, str(exc))
     f = result.forecast
     f.idempotency_key = effective_idempotency_key
 
@@ -666,7 +841,12 @@ async def delegate_task(
             action=envelope.action,
             status="SUCCESS" if f_resp.status != "BLOCKED" else "BLOCKED",
             result=f_resp.model_dump(mode="json"),
-            summary=f"Forecast executed for target '{req.target}' with status '{f_resp.status}'.",
+            # TASK-FUT-008: the summary FRIDAY relays must itself carry the
+            # horizon, range and calibration state — not just a status.
+            summary=(
+                f"Forecast executed for target '{req.target}' with status "
+                f"'{f_resp.status}'. {f_resp.presentation.get('summary', '')}"
+            ).strip(),
             prediction_is_not_authorization=True,
             executable_commands=[],
             execution_time_ms=lat,
@@ -698,8 +878,10 @@ async def delegate_task(
             action=envelope.action,
             status="SUCCESS",
             result=s_resp.model_dump(mode="json"),
-            summary="Scenario evaluated for base forecast '{base_id}'. Risk: "
-                "{s_resp.risk_assessment}.",
+            summary=(
+                f"Scenario evaluated for base forecast '{base_id}'. "
+                f"Risk: {s_resp.risk_assessment}."
+            ),
             prediction_is_not_authorization=True,
             executable_commands=[],
             execution_time_ms=lat,
@@ -765,7 +947,14 @@ async def delegate_task(
             action=envelope.action,
             status="SUCCESS",
             result=cal_resp.model_dump(mode="json"),
-            summary=f"Calibration score ECE: {cal_resp.overall_ece}, trend: {cal_resp.trend}.",
+            # TASK-FUT-008: when calibration is unmeasured, the summary must
+            # not present the 0.0 sentinel ECE as a score.
+            summary=(
+                "Calibration is unmeasured: no resolved forecast pairs yet, "
+                "so no ECE or trend can be reported."
+                if cal_resp.trend == "unmeasured"
+                else f"Calibration score ECE: {cal_resp.overall_ece}, trend: {cal_resp.trend}."
+            ),
             prediction_is_not_authorization=True,
             executable_commands=[],
             execution_time_ms=lat,
@@ -843,16 +1032,44 @@ async def evaluate_scenario(
     return FridayScenarioResponse(
         scenario_id=s_res.spec.spec_id,
         divergent_prediction=round(div_pred, 2),
-        probability_outcome=0.85 if delta_pct > 20.0 else (base.probability or 0.5),
+        # TASK-FUT-002: the base forecast's probability, verbatim (or None).
+        # The scenario engine perturbs values, not probabilities.
+        probability_outcome=base.probability,
         risk_assessment=risk,
         comparison_to_baseline={
             "delta_absolute": round(div_pred - base.prediction, 2),
             "delta_percentage": round(delta_pct, 2),
             "baseline_prediction": base.prediction,
             "variable_matrix": comparison.variable_matrix,
+            "probability_basis": "base_forecast_probability_not_recomputed_by_scenario_engine",
         },
         assumptions=req.scenario_spec.assumptions,
         scenario_spec=req.scenario_spec.model_dump(mode="json"),
+        evidence_class=getattr(base, "evidence_class", None) or EvidenceClass.SYNTHETIC,
+        evidence_source=getattr(base, "evidence_source", None),
+        # TASK-FUT-008: presentation with the p10–p90 spread averaged across
+        # the scenario's sampled nodes (consistent with div_pred being the
+        # mean of node means above).
+        presentation=scenario_presentation(
+            horizon=getattr(base, "horizon", None),
+            base_prediction=base.prediction,
+            divergent_prediction=div_pred,
+            delta_pct=delta_pct,
+            risk_assessment=risk,
+            monte_carlo=True,
+            range_lower=(
+                sum(d["p10"] for d in s_res.distributions.values())
+                / len(s_res.distributions)
+                if s_res.distributions
+                else None
+            ),
+            range_upper=(
+                sum(d["p90"] for d in s_res.distributions.values())
+                / len(s_res.distributions)
+                if s_res.distributions
+                else None
+            ),
+        ),
         prediction_is_not_authorization=True,
         executable_commands=[],
     )
@@ -1072,6 +1289,21 @@ async def list_friday_forecasts(
 
     out = []
     for m in models:
+        # TASK-FUT-008: rows previously carried no horizon, no range bounds
+        # and no method — a bare prediction + probability + confidence label.
+        presentation = forecast_presentation(
+            target=m.target,
+            horizon=m.horizon,
+            prediction=m.prediction,
+            range_lower=m.range_lower,
+            range_upper=m.range_upper,
+            probability=m.probability,
+            confidence=m.confidence,
+            model_version=m.model_version,
+            calibration_metrics=getattr(m, "calibration_metrics", None),
+            evidence_class=m.evidence_class or EvidenceClass.SYNTHETIC.value,
+            statsforecast_available=STATSFORECAST_AVAILABLE,
+        )
         out.append(
             {
                 "forecast_id": m.forecast_id,
@@ -1082,6 +1314,14 @@ async def list_friday_forecasts(
                 "confidence": m.confidence,
                 "status": m.status,
                 "model_version": m.model_version,
+                "horizon": presentation["horizon_text"],
+                "range_lower": m.range_lower,
+                "range_upper": m.range_upper,
+                "presentation": presentation,
+                # TASK-FUT-002: the list surface dropped provenance entirely;
+                # a stored row's class defaults to synthetic when unlabelled.
+                "evidence_class": m.evidence_class or EvidenceClass.SYNTHETIC.value,
+                "evidence_source": m.evidence_source,
             }
         )
     return out
@@ -1095,35 +1335,87 @@ async def list_friday_forecasts(
 async def get_friday_calibration(
     outcome_repo: OutcomeRepository = Depends(get_outcome_repo),
 ) -> FridayCalibrationReport:
-    """Return FRIDAY-consumable calibration report with target breakdown and trends."""
+    """Return FRIDAY-consumable calibration report with target breakdown and trends.
+
+    TASK-FUT-002 rewrite: every number here is computed from the resolved
+    (forecast, outcome) pairs stored in this database -- the same pairing
+    rule the resolve path already uses. The previous implementation
+    computed its curve from invented probabilities (a fixed
+    ``[0.1, 0.2, 0.3, 0.6, 0.75, 0.9]`` ladder, or ``0.2 + i*0.12`` when
+    outcomes existed), multiplied the resulting ECE by 1.1/1.2/1.3 to
+    fabricate per-target values, reported ``brier = ECE * 2``, a fixed
+    0.90 coverage, and a permanent ``trend="improving"``. None of those
+    numbers described any forecast Futuris ever made.
+    """
     analyzer = CalibrationAnalyzer()
-    outcomes = await outcome_repo.list_all(limit=500)
+    pairs = await outcome_repo.list_resolved_with_forecasts(limit=2000)
+    usable = [
+        (forecast, outcome)
+        for forecast, outcome in pairs
+        if forecast.probability is not None and outcome.event_occurred is not None
+    ]
 
-    probs = [0.1, 0.2, 0.3, 0.6, 0.75, 0.9]
-    actuals = [False, False, False, True, True, True]
-    if outcomes:
-        dyn_actuals = [bool(o.event_occurred) for o in outcomes if o.event_occurred is not None]
-        if len(dyn_actuals) >= 4:
-            actuals = dyn_actuals[:6]
-            probs = [0.2 + (i * 0.12) for i in range(len(actuals))]
+    if not usable:
+        return FridayCalibrationReport(
+            overall_ece=0.0,
+            per_target_type_calibration={},
+            trend="unmeasured",
+            recent_accuracy_summary={
+                "calibration_status": "unmeasured",
+                "brier_score": None,
+                "coverage_90_pct": None,
+                "resolved_samples": 0,
+            },
+        )
 
-    curve = analyzer.compute_reliability_curve(
-        predicted_probs=probs,
-        actual_outcomes=actuals,
+    probs = [float(forecast.probability) for forecast, _ in usable]
+    actuals = [bool(outcome.event_occurred) for _, outcome in usable]
+    overall_ece = analyzer.compute_expected_calibration_error(probs, actuals)
+    brier = analyzer.compute_brier_score(probs, actuals)
+
+    per_target: dict[str, float] = {}
+    grouped: dict[str, tuple[list[float], list[bool]]] = {}
+    for (forecast, _outcome), prob, actual in zip(usable, probs, actuals, strict=True):
+        group_probs, group_actuals = grouped.setdefault(forecast.target, ([], []))
+        group_probs.append(prob)
+        group_actuals.append(actual)
+    for target, (group_probs, group_actuals) in grouped.items():
+        per_target[target] = analyzer.compute_expected_calibration_error(
+            group_probs, group_actuals
+        )
+
+    coverage_terms = [
+        1.0 if forecast.range_lower <= outcome.observed_value <= forecast.range_upper else 0.0
+        for forecast, outcome in usable
+        if outcome.observed_value is not None
+    ]
+    coverage = (
+        round(sum(coverage_terms) / len(coverage_terms), 4) if coverage_terms else None
     )
 
+    # Trend: ECE of the older half of resolved pairs vs the recent half
+    # (pairs arrive oldest-first). Fewer than four pairs cannot support a
+    # split, so the trend stays unmeasured rather than asserted.
+    trend: Literal["improving", "degrading", "stable", "unmeasured"] = "unmeasured"
+    if len(usable) >= 4:
+        half = len(usable) // 2
+        older_ece = analyzer.compute_expected_calibration_error(probs[:half], actuals[:half])
+        recent_ece = analyzer.compute_expected_calibration_error(probs[half:], actuals[half:])
+        if recent_ece < older_ece - 0.02:
+            trend = "improving"
+        elif recent_ece > older_ece + 0.02:
+            trend = "degrading"
+        else:
+            trend = "stable"
+
     return FridayCalibrationReport(
-        overall_ece=curve.expected_calibration_error,
-        per_target_type_calibration={
-            "service:checkout:capacity_exceedance_24h": curve.expected_calibration_error,
-            "business:leads:next_7d": round(curve.expected_calibration_error * 1.1, 4),
-            "risk:security:threat_escalation_48h": round(curve.expected_calibration_error * 1.2, 4),
-            "trading:btc:volatility_spike_24h": round(curve.expected_calibration_error * 1.3, 4),
-        },
-        trend="improving",
+        overall_ece=overall_ece,
+        per_target_type_calibration=per_target,
+        trend=trend,
         recent_accuracy_summary={
-            "brier_score": round(curve.expected_calibration_error * 2, 4),
-            "coverage_90_pct": 0.90,
-            "resolved_samples": max(len(outcomes), len(actuals)),
+            "calibration_status": "measured",
+            "brier_score": round(brier, 4),
+            "coverage_90_pct": coverage,
+            "resolved_samples": len(usable),
         },
     )

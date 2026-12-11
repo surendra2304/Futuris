@@ -8,9 +8,10 @@ version = "2.0.0"
 description = "Calibrated predictive intelligence and forecasting platform"
 readme = "README.md"
 requires-python = ">=3.11"
+# TASK-SEN-012 (2026-11-15): fleet-shared floors reconciled with SEN-002's live-venv probe; see docs/DEPENDENCY_LOCKS.md.
 dependencies = [
-    "fastapi>=0.110.0,<1.0.0",
-    "uvicorn[standard]>=0.28.0,<1.0.0",
+    "fastapi>=0.161.1,<1.0.0",
+    "uvicorn[standard]>=0.54.0,<1.0.0",
     "pydantic>=2.6.0,<3.0.0",
     "pydantic-settings>=2.2.0,<3.0.0",
     "sqlalchemy[asyncio]>=2.0.28,<3.0.0",
@@ -22,16 +23,25 @@ dependencies = [
     "redis>=5.0,<7.0",
     "statsforecast>=1.7.0",
     "pandas>=2.2.0",
+    "pyarrow>=25.0.1",
     "numpy>=1.26.0",
-    "python-dotenv>=1.0.0",
+    "python-dotenv>=1.2.4",
     "prometheus-client>=0.20.0",
     "typer>=0.12.0",
     "rich>=13.7.0",
 ]
 
 [project.optional-dependencies]
+# TASK-IG-FUT-01 post-ARM adoption set. NEVER install on the current
+# fleet: the measured SDK import peaks at ~996 MB RSS on a 956 MB host
+# (docs/DATA_BACKBONE_IGFUT01.md). Install ONLY on the ARM server
+# (pip install 'futuris[openbb]'), then pin the resolved set.
+openbb = [
+    "openbb>=5.0,<6.0",
+    "openbb-yfinance",
+]
 dev = [
-    "pytest>=8.0.0",
+    "pytest>=9.0.3",
     "pytest-asyncio>=0.23.5",
     "pytest-cov>=5.0.0",
     "ruff>=0.3.0",

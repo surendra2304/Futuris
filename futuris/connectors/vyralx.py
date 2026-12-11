@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-import math
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timezone
+UTC = timezone.utc  # 3.11+ name: datetime.UTC is timezone.utc
 from typing import Any
 from uuid import uuid4
 
@@ -48,7 +48,7 @@ class VyralXConnector(BaseConnector):
         circuit = peer_circuits.get("vyralx")
         if not circuit.allow_request():
             logger.warning("vyralx_circuit_open_degrading", series_id=series_id)
-            return self._generate_fallback_observations(s_dt, e_dt, series_id)
+            return []
 
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -80,7 +80,7 @@ class VyralXConnector(BaseConnector):
             circuit.record_failure()
             logger.warning("vyralx_telemetry_fetch_failed", error=str(exc))
 
-        return self._generate_fallback_observations(s_dt, e_dt, series_id)
+        return []
 
     async def fetch_viral_cascades(
         self,
@@ -172,35 +172,3 @@ class VyralXConnector(BaseConnector):
             except Exception as parse_err:
                 logger.debug("vyralx_parse_row_skipped", error=str(parse_err))
         return sorted(observations, key=lambda o: o.observed_at)
-
-    def _generate_fallback_observations(
-        self,
-        start: datetime,
-        end: datetime,
-        series_id: str,
-    ) -> list[Observation]:
-        """Generate smooth synthetic baseline when VyralX connection is degraded."""
-        logger.info("generating_vyralx_fallback_telemetry", series_id=series_id)
-        current = start
-        step = timedelta(minutes=15)
-        results: list[Observation] = []
-        t_idx = 0
-
-        while current <= end:
-            # Deterministic harmonic trend with baseline growth
-            base_score = 50.0 + 15.0 * math.sin(t_idx * 0.15) + (t_idx * 0.2)
-            results.append(
-                Observation(
-                    observation_id=uuid4(),
-                    observed_at=current,
-                    source="vyralx:fallback",
-                    series_id=series_id,
-                    value=round(base_score, 2),
-                    unit="virality_score",
-                    tags={"degraded": "circuit_open_or_offline"},
-                )
-            )
-            current += step
-            t_idx += 1
-
-        return results

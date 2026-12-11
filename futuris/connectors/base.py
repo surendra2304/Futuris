@@ -80,3 +80,14 @@ class BaseConnector(ABC):
     async def fetch(self, start: datetime, end: datetime) -> list[Observation]:
         """Fetch observations in the specified time window [start, end]."""
         raise NotImplementedError
+
+    async def fetch_for_target(
+        self, _target: str, start: datetime, end: datetime
+    ) -> list[Observation]:
+        """Fetch target-specific observations when a connector supports routing.
+
+        Existing connectors remain target agnostic by default. Target-aware
+        connectors can override this method so a forecast for BTC, for example,
+        does not accidentally consume an unrelated service telemetry series.
+        """
+        return await self.fetch(start, end)

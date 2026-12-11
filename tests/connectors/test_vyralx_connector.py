@@ -53,8 +53,8 @@ async def test_vyralx_connector_fetch_success():
 
 
 @pytest.mark.asyncio
-async def test_vyralx_connector_degrades_on_http_error():
-    """Verify fallback observations are generated smoothly when HTTP fails."""
+async def test_vyralx_connector_returns_no_observations_on_http_error():
+    """An unavailable VyralX peer must not turn fabricated values into telemetry."""
     start = datetime(2026, 10, 20, 0, 0, tzinfo=UTC)
     end = datetime(2026, 10, 20, 1, 0, tzinfo=UTC)
     series_id = "vyralx:trend:fallback_test"
@@ -67,15 +67,12 @@ async def test_vyralx_connector_degrades_on_http_error():
 
     observations = await connector.fetch(start, end, series_id=series_id)
 
-    assert len(observations) > 0
-    assert observations[0].source == "vyralx:fallback"
-    assert observations[0].tags.get("degraded") == "circuit_open_or_offline"
-    assert all(obs.value > 0 for obs in observations)
+    assert observations == []
 
 
 @pytest.mark.asyncio
-async def test_vyralx_connector_circuit_open_immediate_fallback():
-    """Verify circuit breaker open state avoids network call and generates fallback."""
+async def test_vyralx_connector_circuit_open_fails_closed_without_network_call():
+    """An open circuit avoids the request and produces no fabricated observations."""
     circuit = peer_circuits.get("vyralx")
     circuit.state = CircuitState.OPEN
     circuit.opened_at = time.monotonic()
@@ -96,8 +93,7 @@ async def test_vyralx_connector_circuit_open_immediate_fallback():
         obs = await connector.fetch(start, end)
 
         assert not called
-        assert len(obs) > 0
-        assert obs[0].source == "vyralx:fallback"
+        assert obs == []
     finally:
         circuit.reset()
 

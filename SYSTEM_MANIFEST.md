@@ -59,7 +59,9 @@ MEMORA_URL=http://memora:8000
 MEMORA_API_KEY=<configure in secret environment>
 
 # 3. 📈 Stratex 24/7 Algorithmic Trading Platform
-STRATEX_URL=http://stratex:8000
+# Stratex runs on a separate fleet server; route cross-server calls through Caddy.
+STRATEX_URL=https://friday-universe.duckdns.org/stratex
+# Use Stratex's read-only Trading Bot Read Key from the secure credential store.
 STRATEX_API_KEY=<configure in secret environment>
 
 # 4. 🧠 IntelX Evidence & Intelligence Research Engine

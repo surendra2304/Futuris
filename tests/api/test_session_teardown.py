@@ -39,7 +39,7 @@ import futuris.storage.db as storage_db
 from futuris.api.app import app
 from futuris.api.errors import FuturisAPIError
 from futuris.api.routers import market as market_router
-from futuris.connectors.base import Observation
+from futuris.market_data.models import MarketDataResult, OHLCVBar
 from futuris.core.enums import ConfidenceLevel, ForecastStatus
 from futuris.core.schemas import Forecast
 from futuris.infra.config import settings
@@ -144,34 +144,22 @@ async def test_market_route_refuses_to_report_an_unpersisted_forecast(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """A persistence failure must not produce a 200 advisory with a null id."""
-    now = datetime.now(UTC)
+    class FakeBackbone:
+        @classmethod
+        def from_settings(cls):
+            return cls()
 
-    async def fake_fetch(self: object, start: datetime, end: datetime) -> list[Observation]:
-        return [
-            Observation(
-                observed_at=now,
-                source="stratex",
-                series_id="market:volatility_index",
-                value=0.42,
-                unit="ratio",
-            ),
-            Observation(
-                observed_at=now,
-                source="stratex",
-                series_id="portfolio:max_drawdown_pct",
-                value=7.5,
-                unit="percent",
-            ),
-            Observation(
-                observed_at=now,
-                source="stratex",
-                series_id="portfolio:equity",
-                value=125000.0,
-                unit="usd",
-            ),
-        ]
+        async def get_ohlcv(self, symbol, start, end, interval):
+            bars = [OHLCVBar(
+                symbol=symbol, provider_symbol="BTC-USD", timestamp=end-timedelta(hours=h),
+                open=100.0, high=101.0, low=99.0, close=100.0 + h * 0.01,
+                provider="fixture", source="market_data:fixture:BTC-USD",
+            ) for h in range(200, -1, -1)]
+            return MarketDataResult(status="ok", symbol=symbol, interval=interval,
+                provider="fixture", source="market_data:fixture:BTC-USD", bars=bars,
+                fetched_at=end)
 
-    monkeypatch.setattr(market_router.TradingBotConnector, "fetch", fake_fetch)
+    monkeypatch.setattr(market_router, "MarketDataBackbone", FakeBackbone)
 
     async def failing_create(
         self: ForecastRepository, forecast: Forecast, idempotency_key: str | None = None
@@ -197,27 +185,22 @@ async def test_market_route_persists_and_labels_live_evidence(
     client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The happy path of the same pipeline: persisted, live evidence, real id."""
-    now = datetime.now(UTC)
+    class FakeBackbone:
+        @classmethod
+        def from_settings(cls):
+            return cls()
 
-    async def fake_fetch(self: object, start: datetime, end: datetime) -> list[Observation]:
-        return [
-            Observation(
-                observed_at=now,
-                source="stratex",
-                series_id="market:volatility_index",
-                value=0.42,
-                unit="ratio",
-            ),
-            Observation(
-                observed_at=now,
-                source="stratex",
-                series_id="portfolio:max_drawdown_pct",
-                value=7.5,
-                unit="percent",
-            ),
-        ]
+        async def get_ohlcv(self, symbol, start, end, interval):
+            bars = [OHLCVBar(
+                symbol=symbol, provider_symbol="BTC-USD", timestamp=end-timedelta(hours=h),
+                open=100.0, high=101.0, low=99.0, close=100.0 + h * 0.01,
+                provider="fixture", source="market_data:fixture:BTC-USD",
+            ) for h in range(200, -1, -1)]
+            return MarketDataResult(status="ok", symbol=symbol, interval=interval,
+                provider="fixture", source="market_data:fixture:BTC-USD", bars=bars,
+                fetched_at=end)
 
-    monkeypatch.setattr(market_router.TradingBotConnector, "fetch", fake_fetch)
+    monkeypatch.setattr(market_router, "MarketDataBackbone", FakeBackbone)
 
     response = await client.post(
         "/v1/market/forecast",
@@ -226,7 +209,7 @@ async def test_market_route_persists_and_labels_live_evidence(
     assert response.status_code == 200, response.text
     payload = response.json()
     assert payload["evidence_class"] == "live"
-    assert payload["evidence_source"] == "stratex_telemetry"
+    assert payload["evidence_source"] == "market_data_backbone"
 
     forecast_id = UUID(payload["forecast_id"])
     factory: async_sessionmaker[AsyncSession] = storage_db.async_session_factory  # type: ignore[assignment]

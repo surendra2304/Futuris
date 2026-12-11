@@ -6,8 +6,6 @@ from pydantic import AliasChoices, Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
-import os
-
 class Settings(BaseSettings):
     """Central configuration for FUTURIS services and infrastructure."""
 
@@ -94,8 +92,10 @@ class Settings(BaseSettings):
     )
     MEMORA_API_KEY: str | None = Field(
         default=None,
+        # TASK-MEM-005-R1: MEMORA_API_KEY dropped — Futuris authenticates to
+        # Memora with its own dedicated/per-agent key only.
         validation_alias=AliasChoices(
-            "FUTURIS_MEMORA_API_KEY", "FUTURIS_API_KEY", "MEMORA_API_KEY"
+            "FUTURIS_MEMORA_API_KEY", "FUTURIS_API_KEY"
         ),
         description="Live Memora Cloud Memory API Key",
     )
@@ -146,9 +146,45 @@ class Settings(BaseSettings):
             "synthetic generator (default), NEXUS telemetry broker, or VyralX trend stream."
         ),
     )
+    FUTURIS_FIT_MEMORY_BUDGET_MB: int = Field(
+        default=256,
+        ge=1,
+        description=(
+            "TASK-FUT-017: explicit pre-fit memory budget (MB) for one "
+            "forecast's model fits. Before any candidate is fitted, "
+            "futuris.models.fit_cost estimates each fit and shortlists the "
+            "candidates to fit inside this budget; the winner's full-data "
+            "refit is checked the same way. Half the 512M MemoryMax "
+            "backstop, so the cap binds while there is still headroom -- "
+            "the MemoryMax is the backstop, not the control."
+        ),
+    )
     NEXUS_URL: str = Field(
         default="http://nexus-service.local",
         description="NEXUS telemetry broker URL (used when FUTURIS_TELEMETRY_SOURCE=nexus)",
+    )
+    FUTURIS_MARKET_DATA_PROVIDERS: str = Field(
+        default="yahoo_chart,stooq",
+        description=(
+            "TASK-IG-FUT-01: ordered, comma-separated provider names for the "
+            "market-data backbone (futuris/market_data). Registered names: "
+            "yahoo_chart, stooq, openbb_sdk. Providers are tried in order; "
+            "the first returning real data wins and total failure is an "
+            "explicit unavailable -- there is no synthetic fallback. "
+            "openbb_sdk additionally requires the OpenBB Platform SDK to be "
+            "installed (post-ARM adoption path)."
+        ),
+    )
+    FUTURIS_OPENBB_PROVIDER: str = Field(
+        default="yfinance",
+        description=(
+            "TASK-IG-FUT-01: OpenBB provider extension the openbb_sdk "
+            "backbone provider routes through when the SDK is installed "
+            "(post-ARM adoption path). 'yfinance' is the free, keyless "
+            "default. Read only when 'openbb_sdk' is among "
+            "FUTURIS_MARKET_DATA_PROVIDERS; changing it is a config "
+            "change, never a code change."
+        ),
     )
     NEXUS_API_KEY: str | None = Field(
         default=None,
@@ -196,6 +232,32 @@ class Settings(BaseSettings):
             "spoof their address and escape the anonymous budget."
         ),
     )
+    ECON_CALENDAR_MODULE_PATH: str | None = Field(
+        default=None,
+        description=(
+            "TASK-FUT-030: override path to the IG2-STR-11 economic-calendar "
+            "feed module (Stratex/research/economic_calendar.py). Unset means "
+            "auto-resolve by walking up from the Futuris package to the repo "
+            "root (monorepo and fleet sibling layouts)."
+        ),
+    )
+    ECON_CALENDAR_STORE_PATH: str | None = Field(
+        default=None,
+        description=(
+            "TASK-FUT-030: override path to the feed's JSONL store. Unset "
+            "means next to the feed module "
+            "(Stratex/research/economic_calendar.jsonl)."
+        ),
+    )
+    ECON_CALENDAR_REFRESH_MAX_AGE_HOURS: float = Field(
+        default=24.0,
+        ge=0,
+        description=(
+            "TASK-FUT-030: how stale the calendar store may be before an "
+            "outlook refreshes it through the feed's own refresh() (hours). "
+            "A failed refresh keeps serving the last stored events."
+        ),
+    )
     CORS_ORIGINS: list[str] = Field(
         default=[
             "https://friday-universe.duckdns.org",
@@ -208,20 +270,10 @@ class Settings(BaseSettings):
         description="Allowed CORS origin domains.",
     )
 
-    def _friday_standalone_test_database_url(self) -> str:
-        enabled = os.getenv("FRIDAY_STANDALONE_TEST_MODE", "").strip().lower() in {"1", "true", "yes"}
-        app_env = (os.getenv("APP_ENV") or self.APP_ENV or "").strip().lower()
-        path = os.getenv("FUTURIS_TEST_DB_PATH", "").strip()
-        if enabled and app_env in {"test", "testing"} and path.startswith("/tmp/"):
-            return f"sqlite+aiosqlite:///{path}"
-        return ""
-
     @property
     def database_backend(self) -> str:
         """Dialect family of the configured database, for readiness receipts."""
 
-        if self._friday_standalone_test_database_url():
-            return "sqlite-test"
         url = (self.DATABASE_URL or "").strip()
         if not url:
             return "unconfigured"
@@ -239,8 +291,6 @@ class Settings(BaseSettings):
         by ``DATABASE_URL``.
         """
 
-        if self._friday_standalone_test_database_url():
-            return
         backend = self.database_backend
         if backend == "unconfigured":
             raise RuntimeError(
@@ -256,10 +306,6 @@ class Settings(BaseSettings):
 
     def resolve_database_url(self) -> str:
         """Return the validated Oracle URL, failing closed when it is absent."""
-
-        test_url = self._friday_standalone_test_database_url()
-        if test_url:
-            return test_url
 
         url = (self.DATABASE_URL or "").strip()
         if not url:

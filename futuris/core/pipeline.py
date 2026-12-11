@@ -2,7 +2,8 @@
 
 import time
 from dataclasses import dataclass, field
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
+UTC = timezone.utc  # 3.11+ name: datetime.UTC is timezone.utc
 from typing import Protocol, TypeVar
 
 from mesh.heavy_task import HeavyTaskCoordinator, HeavyTaskLease, coordinator_from_environment
@@ -11,7 +12,8 @@ from uuid import uuid4
 import pandas as pd
 
 from futuris.connectors.base import BaseConnector, Observation
-from futuris.connectors.synthetic_telemetry import SyntheticTelemetryConnector
+from futuris.connectors.factory import build_target_aware_connector
+from futuris.connectors.provenance import DataProvenance, resolve_provenance
 from futuris.core.decision import (
     ActionSuggestion,
     DecisionImplication,
@@ -19,7 +21,7 @@ from futuris.core.decision import (
     decision_support,
 )
 from futuris.core.enums import ForecastStatus, SignalClass
-from futuris.core.schemas import Driver, EvidenceRef, Forecast
+from futuris.core.schemas import EvidenceRef, Forecast
 from futuris.evaluation.confidence import ConfidenceAssessor, confidence_assessor
 from futuris.evidence.snapshots import EvidenceSnapshotter
 from futuris.features.contextualize import ContextLayer
@@ -33,6 +35,7 @@ from futuris.infra.cpu import (
 )
 from futuris.infra.logging import get_logger
 from futuris.models.base import ModelPrediction
+from futuris.models.fit_cost import final_fit_within_budget, resolve_fit_memory_budget
 from futuris.models.registry import model_registry
 from futuris.models.routing import ModelRouter, SeriesMetadata
 from futuris.models.selection import select_best_adapter
@@ -80,6 +83,9 @@ class ModelingInput:
     horizon: timedelta
     capacity_threshold: float
     model_budget_seconds: float | None = None
+    # TASK-FUT-017: pre-fit memory cap for this forecast's fits (MB).
+    # None resolves to FUTURIS_FIT_MEMORY_BUDGET_MB inside selection.
+    memory_budget_mb: float | None = None
 
 
 @dataclass
@@ -94,6 +100,7 @@ class ModelingOutput:
     as_of: datetime
     target: str
     selection_metadata: dict[str, object] = field(default_factory=dict)
+    provenance: DataProvenance | None = None
 
 
 @dataclass
@@ -108,10 +115,19 @@ class IngestionStage:
     name = "ingestion"
 
     def __init__(self, connector: BaseConnector | None = None) -> None:
-        self.connector = connector or SyntheticTelemetryConnector(seed=42)
+        # TASK-REL-018: the default is the CONFIGURED telemetry source
+        # (FUTURIS_TELEMETRY_SOURCE via the connector factory -- the same
+        # source the unattended scheduler uses), not a hardcoded synthetic
+        # generator. A missing source uses deterministic synthetic data only
+        # outside production; production returns no rows and leaves the target
+        # unavailable. The target-aware wrapper still routes supported market
+        # and FRED targets to their dedicated measured providers.
+        self.connector = connector or build_target_aware_connector()
 
     async def execute(self, inp: IngestionInput) -> list[Observation]:
-        return await self.connector.fetch(inp.start_time, inp.end_time)
+        return await self.connector.fetch_for_target(
+            inp.target, inp.start_time, inp.end_time
+        )
 
 
 class NormalizationStage:
@@ -135,14 +151,23 @@ class ContextualizationStage:
         self.context_layer = context_layer or ContextLayer()
         self.snapshotter = snapshotter or EvidenceSnapshotter()
 
-    async def execute(self, inp: ContextualizationInput) -> tuple[pd.DataFrame, EvidenceRef]:
+    async def execute(
+        self,
+        inp: ContextualizationInput,
+        provenance: DataProvenance | None = None,
+    ) -> tuple[pd.DataFrame, EvidenceRef]:
         df = self.context_layer.build_feature_table(inp.signal_set, as_of=inp.as_of)
+        if provenance is None:
+            # No caller-resolved provenance (stage composed standalone): fail
+            # closed to the synthetic label rather than claiming measurement.
+            provenance = resolve_provenance(None, [])
         ev_ref = self.snapshotter.freeze_snapshot(
             signal_set=inp.signal_set,
             as_of=inp.as_of,
             forecast_id=uuid4(),
-            source_id="telemetry:synthetic",
+            source_id=provenance.source_id,
             signal_class=SignalClass.TELEMETRY,
+            evidence_class=provenance.evidence_class,
         )
         return df, ev_ref
 
@@ -260,11 +285,40 @@ class ModelingStage:
             step_minutes=step_minutes,
             budget_seconds=inp.model_budget_seconds,
             cpu_saturated=cpu_saturated,
+            memory_budget_mb=inp.memory_budget_mb,
         )
         best_adapter = selection.adapter
         best_score = selection.score
         is_fallback = selection.is_fallback
 
+        # TASK-FUT-017: the winner's full-data refit is a second fit, on
+        # more rows than the backtest train split -- check its estimate
+        # against the same budget before starting it. When it does not
+        # fit, refit the naive baseline instead (its incremental memory
+        # over the already-loaded frame is about one series copy) and
+        # say so in the metadata and the model version: a capped
+        # forecast must never look like the winner's forecast.
+        fit_budget_mb = resolve_fit_memory_budget(inp.memory_budget_mb)
+        final_fit_capped = False
+        final_fit_estimate_mb: float | None = None
+        within_budget, final_fit_estimate_mb = final_fit_within_budget(
+            best_adapter.name,
+            len(y_series),
+            x_df.shape[1],
+            fit_budget_mb,
+            n_exog=x_df.shape[1],
+        )
+        if not within_budget:
+            final_fit_capped = True
+            logger.warning(
+                "modeling_final_fit_cost_capped",
+                adapter=best_adapter.name,
+                estimate_mb=final_fit_estimate_mb,
+                budget_mb=fit_budget_mb,
+                fallback_adapter="naive",
+            )
+            best_adapter = model_registry.get_adapter("naive")
+            best_score = selection.score  # backtest score stays the winner's
         best_adapter.fit(x_df, y_series, as_of=inp.as_of)
         final_prediction = best_adapter.predict(
             horizon=horizon_steps,
@@ -275,7 +329,16 @@ class ModelingStage:
         model_version_str = model_registry.get_version_string(best_adapter)
         if is_fallback:
             model_version_str = f"{model_version_str}:fallback_after_candidate_failures"
+        if final_fit_capped:
+            model_version_str = f"{model_version_str}:final_fit_cost_capped"
 
+        selection_metadata = selection.metadata()
+        # TASK-FUT-017: the final-refit cap decision rides with the
+        # selection metadata into Forecast.model_metadata.
+        selection_metadata["final_fit_estimate_mb"] = final_fit_estimate_mb
+        selection_metadata["final_fit_cost_capped"] = final_fit_capped
+        if final_fit_capped:
+            selection_metadata["final_fit_fallback_adapter"] = "naive"
         return ModelingOutput(
             prediction=final_prediction,
             model_version=model_version_str,
@@ -286,7 +349,7 @@ class ModelingStage:
             horizon=inp.horizon,
             as_of=inp.as_of,
             target=inp.target,
-            selection_metadata=selection.metadata(),
+            selection_metadata=selection_metadata,
         )
 
 
@@ -321,22 +384,15 @@ class CalibrationDecisionStage:
             target_column="value",
             evidence_id=inp.evidence_ref.evidence_id,
         )
-        if not drivers:
-            drivers = [
-                Driver(
-                    name="diurnal_traffic_cycle",
-                    direction="positive",
-                    strength=0.85,
-                    leading_or_lagging="leading",
-                    evidence_refs=[inp.evidence_ref.evidence_id],
-                )
-            ]
+        # TASK-FUT-002: no fallback driver. When the analyzer finds no
+        # driver in the features, the forecast carries none -- the previous
+        # behaviour invented a "diurnal_traffic_cycle" driver at a fixed
+        # 0.85 strength and presented it as measured analysis.
 
-        prob = (
-            inp.prediction.exceedance_probability
-            if inp.prediction.exceedance_probability is not None
-            else 0.5
-        )
+        # TASK-FUT-002: the model's exceedance probability is carried
+        # through exactly as produced. When the model produced none, the
+        # distribution omits the key instead of substituting 0.5.
+        prob = inp.prediction.exceedance_probability
         pred_val = inp.prediction.central_estimate
         r_lower = inp.prediction.range_lower
         r_upper = inp.prediction.range_upper
@@ -347,8 +403,9 @@ class CalibrationDecisionStage:
             "p50": pred_val,
             "p75": round(r_lower + 0.75 * (r_upper - r_lower), 2),
             "p90": r_upper,
-            "exceedance_probability": prob,
         }
+        if prob is not None:
+            pred_dist["exceedance_probability"] = prob
         intervals_data = [
             {"step": i + 1, "lower": inter.lower, "central": inter.central, "upper": inter.upper}
             for i, inter in enumerate(inp.prediction.intervals[:10])
@@ -356,12 +413,15 @@ class CalibrationDecisionStage:
         # Only the forecast's own implied Brier score can be computed here:
         # ECE and empirical coverage require resolved outcomes, which this
         # pipeline run has none of. The calibration analyzer adds real scores
-        # once outcomes exist.
-        cal_metrics = {
-            "brier_score": round(prob * (1.0 - prob), 4),
+        # once outcomes exist. TASK-FUT-002: with no exceedance probability
+        # there is nothing to derive even the implied score from, so the key
+        # is omitted rather than computed from a substituted 0.5.
+        cal_metrics: dict[str, float | int | bool | str] = {
             "n_resolved_outcomes": 0,
             "calibration_status": "uncalibrated",
         }
+        if prob is not None:
+            cal_metrics["brier_score"] = round(prob * (1.0 - prob), 4)
         mod_meta = {
             "model_version": inp.model_version,
             "best_validation_score": round(inp.best_score, 4),
@@ -369,6 +429,15 @@ class CalibrationDecisionStage:
             "prediction_is_not_authorization": True,
             **inp.selection_metadata,
         }
+        if inp.provenance is not None:
+            # TASK-REL-018: the payload names the connector that fed the
+            # forecast and whether its data was synthetic, in machine- and
+            # human-readable form.
+            mod_meta["data_connector"] = inp.provenance.connector
+            mod_meta["data_synthetic"] = inp.provenance.synthetic
+            mod_meta["data_sources"] = inp.provenance.source_id
+        if not drivers:
+            mod_meta["driver_analysis"] = "no_driver_found_in_features"
 
         forecast = Forecast(
             forecast_id=uuid4(),
@@ -384,7 +453,9 @@ class CalibrationDecisionStage:
             drivers=drivers,
             evidence=[inp.evidence_ref],
             model_version=inp.model_version,
-            assumptions=["traffic regime stable"],
+            # TASK-FUT-002: no hardcoded assumption. Nothing in this stage
+            # measures regime stability, so the forecast asserts none.
+            assumptions=[],
             review_at=inp.as_of + (inp.horizon / 4),
             status=ForecastStatus.ACTIVE,
             predictive_distribution=pred_dist,
@@ -394,7 +465,11 @@ class CalibrationDecisionStage:
             prediction_is_not_authorization=True,
             executable_commands=[],
             evidence_class=inp.evidence_ref.evidence_class,
-            evidence_source=inp.evidence_ref.source,
+            evidence_source=(
+                inp.provenance.describe()
+                if inp.provenance is not None
+                else inp.evidence_ref.source
+            ),
         )
 
         implications = self.decision_tool.implications(forecast)
@@ -446,6 +521,11 @@ class ForecastingPipeline:
         )
         durations["ingestion"] = round((time.perf_counter() - t0) * 1000, 2)
 
+        # TASK-REL-018: provenance is derived from the connector that
+        # actually fed this run and the sources its observations carry --
+        # never from a hardcoded label or a caller-supplied string.
+        provenance = resolve_provenance(self.ingestion.connector, raw)
+
         # 2. Normalization
         t0 = time.perf_counter()
         signal_set = await self.normalization.execute(NormalizationInput(observations=raw))
@@ -454,7 +534,8 @@ class ForecastingPipeline:
         # 3. Contextualization & Snapshotting
         t0 = time.perf_counter()
         features_df, ev_ref = await self.contextualization.execute(
-            ContextualizationInput(signal_set=signal_set, as_of=as_of)
+            ContextualizationInput(signal_set=signal_set, as_of=as_of),
+            provenance=provenance,
         )
         durations["contextualization"] = round((time.perf_counter() - t0) * 1000, 2)
 
@@ -472,6 +553,7 @@ class ForecastingPipeline:
             ),
             evidence_ref=ev_ref,
         )
+        modeling_out.provenance = provenance
         durations["modeling"] = round((time.perf_counter() - t0) * 1000, 2)
 
         # 5. Calibration & Decision

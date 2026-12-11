@@ -12,7 +12,13 @@ from typing import Any
 
 #: Context keys the forecasting path coerces to float. Anything else in
 #: ``context`` is carried through as a labelled driver and never coerced.
-NUMERIC_CONTEXT_KEYS = ("point_estimate", "current_value", "probability")
+NUMERIC_CONTEXT_KEYS = (
+    "point_estimate",
+    "current_value",
+    "probability",
+    "range_lower",
+    "range_upper",
+)
 
 
 def validate_context_numeric_keys(value: dict[str, Any]) -> dict[str, Any]:
@@ -39,4 +45,17 @@ def validate_context_numeric_keys(value: dict[str, Any]) -> dict[str, Any]:
             )
         if cleaned[key] != cleaned[key] or cleaned[key] in (float("inf"), float("-inf")):
             raise ValueError(f"context.{key} must be a finite number")
+
+    point = cleaned.get("point_estimate", cleaned.get("current_value"))
+    if point is None and cleaned.get("probability") is not None:
+        point = cleaned["probability"] * 100.0
+    if point is not None:
+        lower, upper = cleaned.get("range_lower"), cleaned.get("range_upper")
+        if lower is not None and lower > point:
+            raise ValueError("context.range_lower must not exceed the forecast estimate")
+        if upper is not None and upper < point:
+            raise ValueError("context.range_upper must not be below the forecast estimate")
+    lower, upper = cleaned.get("range_lower"), cleaned.get("range_upper")
+    if lower is not None and upper is not None and lower > upper:
+        raise ValueError("context.range_lower must not exceed context.range_upper")
     return cleaned

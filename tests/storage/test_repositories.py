@@ -117,6 +117,46 @@ async def test_forecast_create_and_get_round_trip(
 
 
 @pytest.mark.asyncio
+async def test_legacy_dangling_driver_evidence_is_dropped_on_read(
+    test_session: AsyncSession, sample_forecast: Forecast, caplog
+):
+    """A malformed legacy row stays readable without claiming missing evidence."""
+    import logging
+
+    from sqlalchemy import update
+
+    from futuris.storage.models import ForecastModel
+
+    repo = ForecastRepository(test_session)
+    created = await repo.create(sample_forecast)
+    missing_evidence_id = uuid4()
+    await test_session.execute(
+        update(ForecastModel)
+        .where(ForecastModel.forecast_id == created.forecast_id)
+        .values(
+            drivers=[
+                {
+                    "name": "traffic_surge",
+                    "direction": "positive",
+                    "strength": 0.85,
+                    "leading_or_lagging": "leading",
+                    "evidence_refs": [str(missing_evidence_id)],
+                }
+            ]
+        )
+    )
+    await test_session.commit()
+
+    with caplog.at_level(logging.WARNING):
+        fetched = await repo.get(created.forecast_id)
+
+    assert fetched is not None
+    assert fetched.drivers[0].name == "traffic_surge"
+    assert fetched.drivers[0].evidence_refs == []
+    assert "forecast_driver_evidence_refs_missing" in caplog.text
+
+
+@pytest.mark.asyncio
 async def test_forecast_point_in_time_query_correctness(
     test_session: AsyncSession, sample_forecast: Forecast
 ):

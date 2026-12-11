@@ -22,7 +22,15 @@ from futuris.infra.logging import get_logger
 
 logger = get_logger("futuris.infra.research_context")
 
-DEFAULT_TIMEOUT_SECONDS = 1.5
+# Live-measured 2026-12-05 (TASK-P22-765): IntelX's /api/v1/futuris/context
+# answers in 2.6-6.0s -- its database is a remote Oracle ADB in
+# ap-hyderabad-1, and every IntelX request pays a ~1s floor before the query
+# even runs. A 1.5s timeout therefore failed every cycle (33 consecutive
+# ReadTimeouts at cycle 105) and the enrichment never arrived. 10.0s matches
+# the injector's own default and the market-router path, keeps the bound well
+# below any cycle budget (hourly refresh; worst case 3 targets x 10s), and
+# preserves the degrade-to-neutral behaviour when the peer is genuinely down.
+DEFAULT_TIMEOUT_SECONDS = 10.0
 FINDING_PREFIX = "intelx:"
 MAX_FINDING_CHARS = 45
 
@@ -36,7 +44,9 @@ async def fetch_research_reports(
 
     The timeout is deliberately well below any request budget: research is
     enrichment, never a dependency, so a slow research agent must not hold up a
-    forecast (see the ``slow-research-peer`` mesh scenario).
+    forecast (see the ``slow-research-peer`` mesh scenario). The bound must
+    still clear the peer's honest latency -- measured 2.6-6.0s live
+    (TASK-P22-765) -- or the enrichment fails on every cycle.
     """
     if "pytest" in sys.modules:
         # Tests must not depend on a live peer; callers inject fixtures instead.

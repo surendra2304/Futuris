@@ -7,6 +7,7 @@ import pytest
 
 from futuris.core.enums import ConfidenceLevel, ForecastStatus
 from futuris.core.schemas import Forecast
+from futuris.core.universe_domains import UNIVERSE_TARGETS, get_target_spec
 from futuris.infra.scheduler import ForecastScheduler, ForecastSubscription
 
 
@@ -26,6 +27,19 @@ def test_scheduler_default_subscriptions():
     assert "macro:T10Y2Y:curve_inversion_30d" in targets
     assert "macro:UNRATE:unemployment_drift_90d" in targets
     assert "service:checkout:capacity_exceedance_24h" in targets
+    macro_targets = [
+        target
+        for target in targets
+        if target.startswith(("macro:DGS10:", "macro:T10Y2Y:", "macro:UNRATE:"))
+    ]
+    assert all(target in UNIVERSE_TARGETS for target in macro_targets)
+    subscriptions = {sub.target: sub for sub in scheduler.subscriptions}
+    assert subscriptions["macro:DGS10:yield_shift_30d"].horizon.days == 30
+    assert subscriptions["macro:DGS10:yield_shift_30d"].lookback_days == 365
+    assert subscriptions["macro:UNRATE:unemployment_drift_90d"].horizon.days == 90
+    assert subscriptions["macro:UNRATE:unemployment_drift_90d"].lookback_days == 730
+    spread_spec = get_target_spec("macro:T10Y2Y:curve_inversion_30d", strict=True)
+    assert spread_spec.unit == "percentage_points"
 
 
 @pytest.mark.asyncio

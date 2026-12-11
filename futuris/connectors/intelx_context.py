@@ -1,6 +1,7 @@
 """IntelX Context Injector fetching external research findings as exogenous features."""
 
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta, timezone
+UTC = timezone.utc  # 3.11+ name: datetime.UTC is timezone.utc
 from math import isfinite
 from typing import Any
 from uuid import NAMESPACE_URL, UUID, uuid4, uuid5
@@ -220,8 +221,10 @@ class IntelXContextInjector:
                             report_id=uuid4(),
                             asset_or_sector=asset_or_sector,
                             published_at=ref_time - timedelta(days=1),
-                            summary="IntelX context for {asset_or_sector}: {len(findings)} "
-                                "findings, {len(signals)} signals.",
+                            summary=(
+                                f"IntelX context for {asset_or_sector}: {len(findings)} "
+                                f"findings, {len(signals)} signals."
+                            ),
                             sentiment_score=sentiment,
                             volatility_impact_factor=vol_factor,
                             key_findings=findings_texts,
@@ -350,8 +353,18 @@ class IntelXContextInjector:
             if isinstance(relevance, dict)
             else payload.get("category", "")
         )
-        market_labels = {str(domain).lower(), str(category).lower()}
-        return bool(market_labels & {"market", "crypto", "cryptocurrency", "digital_assets"})
+        market_labels = {str(domain).strip().lower(), str(category).strip().lower()}
+        return bool(
+            market_labels
+            & {
+                "market",
+                "crypto",
+                "cryptocurrency",
+                "digital_assets",
+                "crypto_trading",
+                "macro_economics",
+            }
+        )
 
     def compute_exogenous_adjustments(
         self,

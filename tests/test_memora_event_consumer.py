@@ -88,12 +88,12 @@ async def test_intelx_notice_is_saved_before_ack_and_duplicate_is_idempotent(mon
         order=order,
     )
 
-    async def persist_notice(_event, _payload):
-        order.append("memora_commit")
+    async def unexpected_memora_write(_event, _payload):
+        raise AssertionError("an event already stored in Memora must not be written twice")
 
     monkeypatch.setattr(
         "futuris.integrations.memora_event_consumer._persist_notice_to_memora",
-        persist_notice,
+        unexpected_memora_write,
     )
 
     @asynccontextmanager
@@ -106,7 +106,7 @@ async def test_intelx_notice_is_saved_before_ack_and_duplicate_is_idempotent(mon
     assert await consume_memora_events_once(fake_client) == 1
     assert list(rows) == ["intelx-run-4-all"]
     assert fake_client.acks == [4]
-    assert order == ["memora_commit", "local_commit", "ack"]
+    assert order == ["local_commit", "ack"]
 
     # A replay after a failed ack/pod restart finds the inbox row and only retries ack.
     assert await consume_memora_events_once(fake_client) == 1
@@ -117,7 +117,6 @@ async def test_intelx_notice_is_saved_before_ack_and_duplicate_is_idempotent(mon
 @pytest.mark.asyncio
 async def test_persistence_failure_does_not_ack_or_advance(monkeypatch):
     rows = {}
-    memora_writes = []
     fake_client = FakeMemora(
         [
             {
@@ -129,12 +128,12 @@ async def test_persistence_failure_does_not_ack_or_advance(monkeypatch):
         ]
     )
 
-    async def persist_notice(_event, _payload):
-        memora_writes.append("persisted")
+    async def unexpected_memora_write(_event, _payload):
+        raise AssertionError("feed consumer must not duplicate the source Memora event")
 
     monkeypatch.setattr(
         "futuris.integrations.memora_event_consumer._persist_notice_to_memora",
-        persist_notice,
+        unexpected_memora_write,
     )
 
     @asynccontextmanager
@@ -146,7 +145,6 @@ async def test_persistence_failure_does_not_ack_or_advance(monkeypatch):
     )
     with pytest.raises(RuntimeError, match="database unavailable"):
         await consume_memora_events_once(fake_client)
-    assert memora_writes == ["persisted"]
     assert fake_client.acks == []
 
 

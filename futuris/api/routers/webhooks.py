@@ -2,7 +2,9 @@
 
 import hmac
 import re
-from datetime import UTC, datetime
+from datetime import datetime, timezone
+UTC = timezone.utc  # 3.11+ name: datetime.UTC is timezone.utc
+from decimal import Decimal
 from typing import Any
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, status
@@ -192,8 +194,24 @@ async def _set_processing_status(event_id: str, state: dict[str, Any]) -> None:
         notice = await session.get(IntelXNoticeModel, event_id)
         if notice is None:
             raise RuntimeError("durable IntelX notice disappeared before processing")
-        notice.payload = {**notice.payload, "futuris_processing": state}
+        # Oracle's native JSON reader may return numeric values as Decimal.
+        # SQLAlchemy's JSON serializer cannot encode Decimal on a later update.
+        notice.payload = {
+            **_json_safe(notice.payload),
+            "futuris_processing": _json_safe(state),
+        }
         await session.commit()
+
+
+def _json_safe(value: Any) -> Any:
+    """Convert Oracle JSON numeric values into standard JSON primitives."""
+    if isinstance(value, Decimal):
+        return int(value) if value == value.to_integral_value() else float(value)
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
 
 
 @router.post(

@@ -281,6 +281,21 @@ class Normalizer:
         total_raw = len(observations)
         series_id = expected_series_id or observations[0].series_id
         unit = expected_unit or observations[0].unit
+        native_daily_market_data = bool(observations) and all(
+            obs.source.startswith("market_data:") and obs.tags.get("interval") == "1d"
+            for obs in observations
+        )
+        market_calendar = (
+            str(observations[0].tags.get("market_calendar", "continuous"))
+            if native_daily_market_data
+            else ""
+        )
+        grid_step_minutes = 1440 if native_daily_market_data else self.grid_step_minutes
+        min_valid_value = self.min_valid_value
+        # Signed return percentages are valid below zero. The generic telemetry
+        # default is a non-negative floor, so it must not erase market losses.
+        if unit.lower() == "percent":
+            min_valid_value = min(min_valid_value, -1_000_000.0)
 
         # 1. Filter by matching series_id and unit, enforce UTC timestamps
         valid_records: list[dict[str, Any]] = []
@@ -313,9 +328,9 @@ class Normalizer:
         # 2. Clean: Drop nulls, clip impossible values
         df.dropna(subset=["timestamp", "value"], inplace=True)
         anomalies_clipped = int(
-            ((df["value"] < self.min_valid_value) | (df["value"] > self.max_valid_value)).sum()
+            ((df["value"] < min_valid_value) | (df["value"] > self.max_valid_value)).sum()
         )
-        df["value"] = df["value"].clip(lower=self.min_valid_value, upper=self.max_valid_value)
+        df["value"] = df["value"].clip(lower=min_valid_value, upper=self.max_valid_value)
 
         # 3. Deduplicate: Last-write-wins on identical timestamps
         before_dedup = len(df)
@@ -325,11 +340,13 @@ class Normalizer:
         df.sort_values("timestamp", inplace=True)
 
         # 4. Align to regular grid
-        start_time = df["timestamp"].min().floor(f"{self.grid_step_minutes}min")
-        end_time = df["timestamp"].max().ceil(f"{self.grid_step_minutes}min")
+        start_time = df["timestamp"].min().floor(f"{grid_step_minutes}min")
+        end_time = df["timestamp"].max().ceil(f"{grid_step_minutes}min")
 
-        grid_freq = f"{self.grid_step_minutes}min"
+        grid_freq = f"{grid_step_minutes}min"
         full_grid = pd.date_range(start=start_time, end=end_time, freq=grid_freq, tz=UTC)
+        if native_daily_market_data and market_calendar == "business":
+            full_grid = full_grid[full_grid.dayofweek < 5]
         total_expected_points = len(full_grid)
 
         # Resample onto grid with mean aggregation for close observations
@@ -337,20 +354,28 @@ class Normalizer:
         resampled = df.resample(grid_freq).mean()
         resampled = resampled.reindex(full_grid)
 
-        # Gap interpolation policy: forward-fill <= max_fill_gap_minutes
-        max_fill_limit = self.max_fill_gap_minutes // self.grid_step_minutes
-        pre_fill_nulls = int(resampled["value"].isna().sum())
+        if native_daily_market_data:
+            # Keep only measured trading sessions. Filling a missing daily
+            # market bar with a copied or zero return would invent evidence.
+            filled = resampled["value"].dropna()
+            gaps_filled = 0
+            long_gaps_count = max(0, total_expected_points - len(filled))
+            cleaned_points = len(filled)
+        else:
+            # Gap interpolation policy: forward-fill <= max_fill_gap_minutes
+            max_fill_limit = self.max_fill_gap_minutes // grid_step_minutes
+            pre_fill_nulls = int(resampled["value"].isna().sum())
 
-        filled = resampled["value"].ffill(limit=max_fill_limit)
-        post_fill_nulls = int(filled.isna().sum())
-        gaps_filled = pre_fill_nulls - post_fill_nulls
+            filled = resampled["value"].ffill(limit=max_fill_limit)
+            post_fill_nulls = int(filled.isna().sum())
+            gaps_filled = pre_fill_nulls - post_fill_nulls
 
-        # Fallback backfill for initial missing point if any
-        filled = filled.bfill(limit=1).fillna(0.0)
+            # Fallback backfill for initial missing point if any
+            filled = filled.bfill(limit=1).fillna(0.0)
 
-        # Count long gaps
-        long_gaps_count = post_fill_nulls
-        cleaned_points = len(filled)
+            # Count long gaps
+            long_gaps_count = post_fill_nulls
+            cleaned_points = len(filled)
         coverage_pct = round((1.0 - (long_gaps_count / max(1, total_expected_points))) * 100.0, 2)
 
         quality_report = DataQualityReport(
@@ -366,7 +391,7 @@ class Normalizer:
         return TrustedSignalSet(
             series_id=series_id,
             unit=unit,
-            grid_step_minutes=self.grid_step_minutes,
+            grid_step_minutes=grid_step_minutes,
             start_time=start_time.to_pydatetime(),
             end_time=end_time.to_pydatetime(),
             timestamps=[ts.to_pydatetime() for ts in filled.index],

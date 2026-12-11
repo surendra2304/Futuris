@@ -33,6 +33,7 @@ import {
   FanChartResponse,
   PortfolioRiskResponse,
 } from '../api/types';
+import { CONFIDENCE_GUIDANCE } from '../utils/confidence';
 
 export const UnifiedDashboardPage: React.FC = () => {
   const [portfolioRisk, setPortfolioRisk] = useState<PortfolioRiskResponse | null>(null);
@@ -642,6 +643,10 @@ export const UnifiedDashboardPage: React.FC = () => {
           <p className="text-xs text-slate-400">
             Futuris penalizes model overconfidence using continuous Brier score calibration sweeps (<code className="text-indigo-300">BS = 1/N sum(p - o)^2</code>).
             Predictions are adjusted through isotonic Platt shrinkage to maintain honest error bands.
+          </p>
+
+          <p className="text-xs text-slate-300" data-testid="confidence-explanation">
+            {CONFIDENCE_GUIDANCE}
           </p>
 
           <div className="flex items-center justify-between pt-2 border-t border-slate-800 text-xs font-mono">

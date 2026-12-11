@@ -210,6 +210,21 @@ async def test_nan_context_value_is_422(client: httpx.AsyncClient) -> None:
 
 
 @pytest.mark.asyncio
+async def test_inconsistent_caller_interval_is_422(client: httpx.AsyncClient) -> None:
+    """Invalid context intervals used to escape as a forecast validation 500."""
+    response = await client.post(
+        "/v1/predictions/predict",
+        json={
+            "target": "memora:storage:capacity_exhaustion_days",
+            "context": {"point_estimate": 45, "range_lower": 50},
+        },
+    )
+    assert response.status_code == 422, response.text
+    body = assert_envelope(response.text, response.status_code)
+    assert "range_lower" in json.dumps(body)
+
+
+@pytest.mark.asyncio
 async def test_empty_target_is_422(client: httpx.AsyncClient) -> None:
     response = await client.post("/v1/predictions/predict", json={"target": "   "})
     assert response.status_code == 422, response.text
@@ -275,10 +290,13 @@ async def test_health_reports_measured_storage_state(
     ``./data/futuris.db`` already existed, and failed on a clean checkout.
     """
     response = await client.get("/health")
+    # Both live storage and the bounded local forecasting probe are healthy.
     assert response.status_code == 200
     body = response.json()
     assert body["storage"]["ready"] is True
     assert body["status"] == "ok"
+    assert body["capabilities"]["storage"]["state"] == "ok"
+    assert body["capabilities"]["forecasting"]["state"] == "ok"
     assert body["storage"]["expected"] >= 12
 
 

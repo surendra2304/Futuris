@@ -1,6 +1,8 @@
-"""Market forecasting: Stratex telemetry, IntelX context and Memora persistence."""
+"""Market forecasting: real market data, IntelX context and Memora persistence."""
 
-from datetime import UTC, datetime, timedelta
+import asyncio
+from datetime import datetime, timedelta, timezone
+UTC = timezone.utc  # 3.11+ name: datetime.UTC is timezone.utc
 from typing import Annotated, Any
 from uuid import uuid4
 
@@ -11,7 +13,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from futuris.api.deps import get_db_session, get_forecast_repo
 from futuris.api.errors import FuturisAPIError
 from futuris.connectors.intelx_context import IntelXContextInjector, IntelXResearchReport
-from futuris.connectors.trading_bot import TradingBotConnector
+from futuris.market_data.service import MarketDataBackbone
 from futuris.core.enums import (
     ConfidenceLevel,
     EvidenceClass,
@@ -22,6 +24,13 @@ from futuris.core.enums import (
 from futuris.core.hashing import content_hash_of
 from futuris.core.schemas import Driver, EvidenceRef, Forecast
 from futuris.ecosystem.adapters import ecosystem_adapter
+from futuris.evaluation.calibration import CalibrationAnalyzer
+from futuris.features.calendar_context import (
+    CalendarFeed,
+    build_calendar_context,
+    format_headline,
+)
+from futuris.features.event_context import build_event_context, headline_event
 from futuris.infra.audit import AuditLogger
 from futuris.infra.auth import AllowAnonymousHeavyRead, AllowAnonymousRead, RequireAnalyst
 from futuris.infra.config import settings
@@ -30,6 +39,7 @@ from futuris.integrations.memora_forecast_publisher import (
     MemoraForecastPublishError,
     publish_forecast_advisory,
 )
+from futuris.presentation.uncertainty import forecast_presentation
 from futuris.storage.db import safe_rollback
 from futuris.storage.repositories import ForecastRepository, OutcomeRepository
 
@@ -46,6 +56,10 @@ class MarketForecastRequest(BaseModel):
     )
     horizons: list[str] = Field(default_factory=lambda: ["24h"], description="Forecast horizons")
     include_intelx: bool = Field(default=True, description="Enrich with IntelX exogenous research")
+    include_calendar: bool = Field(
+        default=True,
+        description="Enrich with the economic-calendar feed (TASK-FUT-030)",
+    )
     include_inference: bool = Field(
         default=True, description="Ground with multi-agent Inference Gateway"
     )
@@ -79,14 +93,71 @@ class RegimeOutlookPayload(BaseModel):
         description="Current detected market regime: TRENDING_BULL | TRENDING_BEAR | RANGING | "
             "HIGH_VOLATILITY",
     )
-    transition_probability: float = Field(
-        ..., description="Likelihood of regime shift over horizon"
+    # TASK-FUT-002: no regime history is measured by this path, so no
+    # transition probability is reported. It previously carried an
+    # arbitrary transform of the volatility probability (vol_prob * 0.6
+    # clamped to [0.15, 0.45]) dressed as a measured likelihood.
+    transition_probability: float | None = Field(
+        default=None, description="Likelihood of regime shift over horizon (not measured)"
+    )
+    transition_probability_status: str = Field(
+        default="not_measured",
+        description="Why transition_probability is absent: no regime transition history is tracked",
     )
     predicted_direction: str = Field(..., description="UPWARD | DOWNWARD | SIDEWAYS | VOLATILE")
     rationale: str = Field(
         ...,
         description="Explanatory synthesis of quantitative telemetry and IntelX exogenous context",
     )
+
+
+class MarketEventPayload(BaseModel):
+    """One real-world event classified from an IntelX research report
+    (TASK-IG-FUT-02). The title is the report's own text, cited by id."""
+
+    title: str
+    category: str
+    source: str = "intelx"
+    source_report_id: str
+    published_at: str
+
+
+class EventContextPayload(BaseModel):
+    """Event context block. Status is one of available / none_reported /
+    source_unavailable / not_requested -- stated, never filled in."""
+
+    status: str = "not_requested"
+    events: list[MarketEventPayload] = Field(default_factory=list)
+
+
+class CalendarEventPayload(BaseModel):
+    """One high-impact event from the economic-calendar feed (TASK-FUT-030).
+    The event is the feed's own record, cited verbatim -- never paraphrased
+    or invented."""
+
+    date: str
+    time: str = ""
+    name: str
+    kind: str  # "macro" | "earnings"
+    impact: str  # "high" | "medium" | "low"
+    country: str = ""
+    symbol: str = ""
+    forecast: str = ""
+    previous: str = ""
+    actual: str = ""
+
+
+class CalendarContextPayload(BaseModel):
+    """Calendar context block. Status is one of available / none_upcoming /
+    source_unavailable / not_requested -- stated, never filled in."""
+
+    status: str = "not_requested"
+    events: list[CalendarEventPayload] = Field(default_factory=list)
+    headline: CalendarEventPayload | None = None
+    store_path: str | None = None
+    store_mtime: str | None = None
+    last_refresh_ok: bool | None = None
+    refresh_attempted: bool = False
 
 
 class MarketForecastResponse(BaseModel):
@@ -102,6 +173,28 @@ class MarketForecastResponse(BaseModel):
     memora_event_id: str | None = None
     evidence_class: EvidenceClass = EvidenceClass.SYNTHETIC
     evidence_source: str | None = None
+    # TASK-FUT-002: the confidence in VolatilityForecastPayload is either
+    # derived from resolved market outcomes (status "measured", derivation
+    # stated) or the declared 0.0 uncalibrated sentinel -- never a fixed
+    # plausible-looking constant.
+    confidence_status: str = "uncalibrated"
+    confidence_derivation: str | None = None
+    # TASK-IG-FUT-02: geopolitical/event context classified from the
+    # IntelX reports behind this forecast, each event cited to its
+    # source report. Explanatory only -- it moves no number above.
+    event_context: EventContextPayload = Field(
+        default_factory=lambda: EventContextPayload(status="not_requested")
+    )
+    # TASK-FUT-030: economic-calendar context from the IG2-STR-11 feed
+    # (Stratex/research/economic_calendar.py), each event cited to the
+    # feed's own record. Explanatory only -- it moves no number above.
+    calendar_context: CalendarContextPayload = Field(
+        default_factory=lambda: CalendarContextPayload(status="not_requested")
+    )
+    # TASK-FUT-008: plain-language presentation — horizon in words, the
+    # method named as the deterministic telemetry rule it is, and the
+    # range_pct stated as a rule bound rather than a statistical interval.
+    presentation: dict[str, Any] = Field(default_factory=dict)
 
 
 class MarketAccuracyResponse(BaseModel):
@@ -114,14 +207,78 @@ class MarketAccuracyResponse(BaseModel):
     sample_note: str | None = None
 
 
+async def _market_confidence(
+    forecast_repo: ForecastRepository | None,
+) -> tuple[float, str, str]:
+    """Meta-confidence for a market forecast, derived or declared absent.
+
+    Returns ``(score, status, derivation)``. The score is ``1 - ECE`` over
+    the resolved market forecasts stored in this database when such pairs
+    exist; otherwise it is the declared uncalibrated sentinel ``0.0`` with
+    the reason stated. TASK-FUT-002 replaces the previous fixed formula
+    (base 0.84, floor 0.65, minus an IntelX penalty), which produced a
+    confident-looking number from no measurement at all.
+    """
+    if forecast_repo is None:
+        return (
+            0.0,
+            "uncalibrated",
+            "no forecast store attached, so no resolved market outcomes "
+            "were available to calibrate against",
+        )
+    try:
+        pairs = await OutcomeRepository(forecast_repo.session).list_resolved_with_forecasts(
+            target_prefix="market:"
+        )
+    except Exception as exc:
+        logger.warning("market_calibration_lookup_failed", error=type(exc).__name__)
+        return (
+            0.0,
+            "uncalibrated",
+            "resolved market outcomes could not be read, so no calibration was measured",
+        )
+    usable = [
+        (forecast, outcome)
+        for forecast, outcome in pairs
+        if forecast.probability is not None and outcome.event_occurred is not None
+    ]
+    if not usable:
+        return (
+            0.0,
+            "uncalibrated",
+            "no resolved market forecasts with probabilities yet, so no "
+            "calibration has been measured",
+        )
+    ece = CalibrationAnalyzer().compute_expected_calibration_error(
+        [float(forecast.probability) for forecast, _ in usable],
+        [bool(outcome.event_occurred) for _, outcome in usable],
+    )
+    return (
+        round(1.0 - ece, 4),
+        "measured",
+        f"1 - ECE over {len(usable)} resolved market forecasts (ECE={ece})",
+    )
+
+
+# TASK-FUT-030: default for _generate_market_prediction's calendar_feed --
+# build the real IG2-STR-11 feed lazily. An explicit None means the feed is
+# unavailable (source_unavailable); a passed feed object is used as-is (tests).
+_CALENDAR_AUTO: Any = object()
+
+
 async def _generate_market_prediction(
     symbol: str,
     horizon_hours: int = 24,
     include_intelx: bool = True,
+    include_calendar: bool = True,
     include_inference: bool = True,
     forecast_repo: ForecastRepository | None = None,
     intelx_catalyst: tuple[str, str] | None = None,
     actor_label: str = "system",
+    # TASK-FUT-030: injectable calendar feed for tests. The default
+    # (_CALENDAR_AUTO) builds the real feed lazily; an explicit None
+    # means "feed unavailable" and yields source_unavailable.
+    calendar_feed: Any = _CALENDAR_AUTO,
 ) -> MarketForecastResponse:
     """Combine Stratex telemetry, IntelX research and Inference into a market forecast."""
     clean_sym = symbol.upper().strip() if symbol else "BTCUSDT"
@@ -136,6 +293,7 @@ async def _generate_market_prediction(
         "confidence_penalty": 0.0,
     }
     top_findings = []
+    intelx_fetch_failed = False
     if include_intelx:
         intelx_client = IntelXContextInjector(
             base_url=settings.INTELX_URL,
@@ -148,6 +306,7 @@ async def _generate_market_prediction(
                 as_of=now,
             )
         except Exception as exc:
+            intelx_fetch_failed = True
             logger.warning("intelx_market_query_failed", symbol=clean_sym, error=type(exc).__name__)
         try:
             intelx_reports.extend(
@@ -189,53 +348,159 @@ async def _generate_market_prediction(
         )
         top_findings = [catalyst_summary]
 
-    # 2. Ingest Stratex Market Telemetry
-    trading_connector = TradingBotConnector(
-        base_url=settings.STRATEX_URL,
-        api_key=settings.STRATEX_API_KEY,
+    # TASK-IG-FUT-02: classify the reports behind this forecast into
+    # cited market events (geopolitical conflict, sanctions/trade,
+    # energy supply, monetary policy, regulatory) so the outlook can
+    # explain event-driven moves. Explanatory only: no forecast number
+    # reads this block, and an unreachable IntelX is reported as
+    # source_unavailable rather than backfilled.
+    event_context_model = build_event_context(
+        intelx_reports,
+        requested=include_intelx,
+        source_failed=intelx_fetch_failed,
     )
-    equity_val: float | None = None
-    volatility_metric: float | None = None
-    drawdown_metric: float | None = None
-    try:
-        telemetry_obs = await trading_connector.fetch(start=now - timedelta(hours=48), end=now)
-        for obs in telemetry_obs:
-            if "volatility" in obs.series_id:
-                volatility_metric = float(obs.value)
-            elif "drawdown" in obs.series_id:
-                drawdown_metric = float(obs.value)
-            elif "equity" in obs.series_id:
-                equity_val = float(obs.value)
-    except Exception as exc:
-        logger.warning("stratex_telemetry_unavailable", error=type(exc).__name__)
+    event_context = EventContextPayload(
+        status=event_context_model.status,
+        events=[
+            MarketEventPayload(
+                title=event.title,
+                category=event.category,
+                source=event.source,
+                source_report_id=event.source_report_id,
+                published_at=event.published_at.isoformat(),
+            )
+            for event in event_context_model.events
+        ],
+    )
 
-    if volatility_metric is None or drawdown_metric is None:
+    # TASK-FUT-030: economic-calendar context from the IG2-STR-11 feed
+    # (Stratex/research/economic_calendar.py). The feed is consumed
+    # directly -- its own module, classification and store -- so the
+    # outlook can name the macro release / earnings date it opens on.
+    # Explanatory only: no forecast number reads this block, and an
+    # unreadable feed is reported as source_unavailable rather than
+    # backfilled.
+    feed_obj: CalendarFeed | None = None
+    if calendar_feed is _CALENDAR_AUTO:
+        try:
+            feed_obj = CalendarFeed(
+                module_path=settings.ECON_CALENDAR_MODULE_PATH,
+                store_path=settings.ECON_CALENDAR_STORE_PATH,
+                refresh_max_age_hours=settings.ECON_CALENDAR_REFRESH_MAX_AGE_HOURS,
+            )
+        except (FileNotFoundError, ImportError) as exc:
+            logger.warning(
+                "econ_calendar_feed_unavailable", error=type(exc).__name__
+            )
+            feed_obj = None
+    elif calendar_feed is not None:
+        feed_obj = calendar_feed
+    if include_calendar and feed_obj is not None:
+        # The refresh is synchronous (Nasdaq calls via requests); keep
+        # it off the event loop. It only runs when the store is stale
+        # (missing or older than the configured max age).
+        await asyncio.to_thread(feed_obj.refresh_if_stale)
+    calendar_context_model = build_calendar_context(
+        feed_obj, requested=include_calendar
+    )
+    calendar_context = CalendarContextPayload(
+        status=calendar_context_model.status,
+        events=[
+            CalendarEventPayload(**event.model_dump())
+            for event in calendar_context_model.events
+        ],
+        headline=(
+            CalendarEventPayload(**calendar_context_model.headline.model_dump())
+            if calendar_context_model.headline is not None
+            else None
+        ),
+        store_path=calendar_context_model.store_path,
+        store_mtime=calendar_context_model.store_mtime,
+        last_refresh_ok=calendar_context_model.last_refresh_ok,
+        refresh_attempted=calendar_context_model.refresh_attempted,
+    )
+
+    # 2. Ingest real market OHLCV. MarketDataBackbone records the provider
+    # and has no synthetic fallback; an unavailable or stale feed fails closed.
+    market_data = None
+    try:
+        market_data = await MarketDataBackbone.from_settings().get_ohlcv(
+            clean_sym,
+            start=now - timedelta(days=14),
+            end=now,
+            interval="1h",
+        )
+    except Exception as exc:
+        logger.warning("market_data_unavailable", error=type(exc).__name__)
+    bars = sorted(
+        market_data.bars if market_data and market_data.status == "ok" else [],
+        key=lambda bar: bar.timestamp,
+    )
+    # Need 24 hourly returns for a daily realized-vol estimate and a week of
+    # closes to measure the observed peak-to-current drawdown.
+    closes = [float(bar.close) for bar in bars if float(bar.close) > 0]
+    fresh = bool(bars and (now - bars[-1].timestamp).total_seconds() <= 3 * 3600)
+    if len(closes) < 169 or not fresh:
         raise HTTPException(
             status_code=503,
-            detail=(
-                "Fresh Stratex volatility and drawdown telemetry are required. "
-                "No market forecast was generated from placeholder values."
-            ),
+            detail="Fresh market OHLCV history is required; no placeholder forecast was generated.",
         )
+    import math
+
+    returns = [math.log(closes[i] / closes[i - 1]) for i in range(1, len(closes))]
+    daily_returns = returns[-24:]
+    daily_mean = sum(daily_returns) / len(daily_returns)
+    daily_std = math.sqrt(
+        sum((value - daily_mean) ** 2 for value in daily_returns)
+        / (len(daily_returns) - 1)
+    )
+    volatility_metric = daily_std * math.sqrt(365)
+    peak = max(closes[-168:])
+    drawdown_metric = max(0.0, (peak - closes[-1]) / peak * 100.0)
+    equity_val: float | None = None
+    telemetry_evidence = {
+        "symbol": clean_sym,
+        "as_of": now.isoformat(),
+        "provider": market_data.provider,
+        "source": market_data.source,
+        "interval": market_data.interval,
+        "bar_count": len(bars),
+        "first_bar_at": bars[0].timestamp.isoformat(),
+        "last_bar_at": bars[-1].timestamp.isoformat(),
+        "recent_24h_log_return_std_annualized": volatility_metric,
+        "observed_7d_peak_drawdown_pct": drawdown_metric,
+        "bars": [bar.model_dump(mode="json") for bar in bars],
+    }
     # 3. Compute Volatility Forecast
     sentiment = float(exogenous_adj.get("sentiment_multiplier", 1.0))
     vol_mult = float(exogenous_adj.get("volatility_multiplier", 1.0))
     base_prob = min(0.92, max(0.12, (volatility_metric * 0.70) * vol_mult))
     vol_prob = round(base_prob, 3)
-    confidence_score = round(
-        max(0.65, min(0.95, 0.84 - exogenous_adj.get("confidence_penalty", 0.0))), 2
+    # TASK-FUT-002: confidence is derived from resolved market outcomes or
+    # declared uncalibrated (see _market_confidence) -- not a fixed base.
+    confidence_score, confidence_status, confidence_derivation = await _market_confidence(
+        forecast_repo
     )
 
     lower_pct = round(-2.5 * vol_mult, 2)
     upper_pct = round((3.5 if sentiment >= 1.0 else 1.8) * vol_mult, 2)
 
-    drivers_list = [f"stratex_volatility_idx:{volatility_metric:.2f}"]
-    if equity_val is not None:
-        drivers_list.append(f"telemetry_equity_level:${equity_val:.0f}")
+    # TASK-FUT-002: drivers name only inputs that actually fed the
+    # computation. The equity level is context (it sits in the evidence
+    # hash below), not a driver; and when IntelX returned no findings there
+    # is no IntelX driver -- the previous code appended a filler
+    # "intelx:market_liquidity_baseline" in exactly that case.
+    drivers_list = [f"market_annualized_volatility:{volatility_metric:.2f}"]
+    # Strength carried into the persisted forecast, per driver: for the
+    # volatility driver it is the computed spike probability itself; for
+    # the IntelX driver it is the magnitude of the exogenous adjustment
+    # the research actually applied.
+    driver_strengths: dict[str, float] = {drivers_list[0]: vol_prob}
     if top_findings:
         drivers_list.append(f"intelx:{top_findings[0][:40]}")
-    else:
-        drivers_list.append("intelx:market_liquidity_baseline")
+        driver_strengths[drivers_list[1]] = round(
+            min(1.0, max(abs(sentiment - 1.0), abs(vol_mult - 1.0))), 2
+        )
 
     # 4. Compute Drawdown Risk
     base_dd_prob = min(
@@ -274,6 +539,22 @@ async def _generate_market_prediction(
     if top_findings:
         rationale += f" Catalyst: {top_findings[0]}"
 
+    # TASK-IG-FUT-02: when a real-world event sits behind this outlook,
+    # the rationale says so -- the event's own reported text, its
+    # category, and its source, so a war-driven move reads as one.
+    headline = headline_event(event_context_model.events)
+    if headline is not None:
+        rationale += (
+            f" Event context [{headline.category}]: {headline.title} "
+            f"(IntelX, {headline.published_at.date().isoformat()})."
+        )
+
+    # TASK-FUT-030: when a high-impact calendar release sits inside the
+    # outlook window, the rationale names it -- the feed's own record,
+    # its kind/impact, and its date, so a CPI/FOMC-driven move reads as one.
+    if calendar_context_model.headline is not None:
+        rationale += " " + format_headline(calendar_context_model.headline)
+
     # 6. Qualitative Grounding with Multi-Agent Inference Gateway
     inference_grounded = False
     if include_inference:
@@ -283,7 +564,10 @@ async def _generate_market_prediction(
                 point_estimate=volatility_metric,
                 range_lower=lower_pct,
                 range_upper=upper_pct,
-                model_used="statsforecast_garch_intelx",
+                # TASK-FUT-008: record the deterministic market-data rule honestly;
+                # no statsforecast or GARCH model runs on this path.
+                # The label sent to Inference names the actual deterministic method.
+                model_used="heuristic:market_volatility_rule@v1",
                 probability=vol_prob,
                 contextual_factors=[
                     rationale,
@@ -308,23 +592,13 @@ async def _generate_market_prediction(
                 else (ConfidenceLevel.MEDIUM if confidence_score >= 0.70 else ConfidenceLevel.LOW)
             )
             ev_id = uuid4()
-            # The numbers come from the Stratex telemetry read above, so the
-            # evidence hash is taken over exactly those observations.
-            telemetry_evidence = {
-                "symbol": clean_sym,
-                "as_of": now.isoformat(),
-                "volatility": volatility_metric,
-                "drawdown": drawdown_metric,
-                "equity": equity_val,
-                "observations": [o.model_dump(mode="json") for o in telemetry_obs],
-            }
             evidence_item = EvidenceRef(
                 evidence_id=ev_id,
-                source="stratex:telemetry",
+                source=market_data.source or f"market_data:{market_data.provider}",
                 source_trust=SourceTrust.HIGH,
                 signal_class=SignalClass.TELEMETRY,
                 as_of=now,
-                snapshot_path=f"inline://market/{clean_sym}/stratex-telemetry.json",
+                snapshot_path=f"inline://market/{clean_sym}/{market_data.provider}-ohlcv.json",
                 content_hash=content_hash_of(telemetry_evidence),
                 evidence_class=EvidenceClass.LIVE,
             )
@@ -344,7 +618,7 @@ async def _generate_market_prediction(
                     Driver(
                         name=d[:32],
                         direction="positive" if sentiment >= 1.0 else "negative",
-                        strength=0.85,
+                        strength=driver_strengths.get(d, 0.0),
                         leading_or_lagging="leading",
                         evidence_refs=[ev_id],
                     )
@@ -352,10 +626,15 @@ async def _generate_market_prediction(
                 ],
                 evidence=[evidence_item],
                 assumptions=[rationale],
-                model_version="statsforecast:market_volatility@v2",
+                # TASK-TRUST-001 honest attribution: this forecast is a
+                # deterministic rule over LIVE market data (the 503 gate
+                # above guarantees fresh inputs), NOT a statsforecast run. The
+                # previous label claimed "statsforecast:...@v2" for numbers
+                # computed by a hand-rolled formula.
+                model_version="heuristic:market_volatility_rule@v1",
                 status=ForecastStatus.ACTIVE,
                 evidence_class=EvidenceClass.LIVE,
-                evidence_source="stratex_telemetry",
+                evidence_source="market_data_backbone",
             )
             await forecast_repo.create(db_forecast)
             await AuditLogger(forecast_repo.session).log_mutation(
@@ -443,22 +722,53 @@ async def _generate_market_prediction(
         ),
         regime_outlook=RegimeOutlookPayload(
             current=regime,
-            transition_probability=round(min(0.45, max(0.15, vol_prob * 0.6)), 3),
+            # Not measured by this path; see the payload model.
+            transition_probability=None,
             predicted_direction=predicted_dir,
             rationale=rationale,
         ),
         intelx_context_included=bool(intelx_reports),
+        event_context=event_context,
+        calendar_context=calendar_context,
         inference_grounded=inference_grounded,
         forecast_id=str(persisted_forecast.forecast_id if persisted_forecast else forecast_id),
         timestamp=now.isoformat(),
         memora_event_id=memora_event_id,
+        confidence_status=confidence_status,
+        confidence_derivation=confidence_derivation,
+        # TASK-FUT-008: presentation — interval_level_pct=None because
+        # range_pct is a deterministic rule bound, not a prediction interval.
+        presentation=forecast_presentation(
+            target=f"market:crypto:{clean_sym}:volatility_{horizon_hours}h",
+            horizon=timedelta(hours=horizon_hours),
+            prediction=float(volatility_metric),
+            range_lower=float(lower_pct),
+            range_upper=float(upper_pct),
+            probability=vol_prob,
+            model_version="heuristic:market_volatility_rule@v1",
+            evidence_class=(
+                persisted_forecast.evidence_class
+                if persisted_forecast
+                else EvidenceClass.LIVE
+            ),
+            statsforecast_available=False,
+            interval_level_pct=None,
+            calibration_status_override=(
+                "measured" if confidence_status == "measured" else "unmeasured"
+            ),
+            calibration_clause_override=(
+                f"Calibration has been measured: {confidence_derivation}."
+                if confidence_status == "measured"
+                else f"Calibration is unmeasured — {confidence_derivation}."
+            ),
+        ),
         evidence_class=(
             persisted_forecast.evidence_class if persisted_forecast else EvidenceClass.LIVE
         ),
         evidence_source=(
             persisted_forecast.evidence_source
             if persisted_forecast
-            else "stratex_telemetry"
+            else "market_data_backbone"
         ),
     )
 
@@ -480,6 +790,7 @@ async def post_market_forecast(
         symbol=target_symbol,
         horizon_hours=24,
         include_intelx=req.include_intelx if req else True,
+        include_calendar=req.include_calendar if req else True,
         include_inference=req.include_inference if req else True,
         forecast_repo=forecast_repo,
         actor_label=user.label,
@@ -510,6 +821,7 @@ async def get_market_forecast(
         symbol=symbol,
         horizon_hours=24,
         include_intelx=True,
+        include_calendar=True,
         include_inference=True,
         forecast_repo=forecast_repo,
         actor_label="anonymous_read",

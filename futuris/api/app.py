@@ -1,10 +1,12 @@
 """FastAPI application instance with OpenAPI contracts, error handlers, and UI static mount."""
 
 import asyncio
+import math
 import re
 import time
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import datetime, timezone
+UTC = timezone.utc  # 3.11+ name: datetime.UTC is timezone.utc
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
@@ -32,27 +34,19 @@ from futuris.api.routers.events import router as events_router
 from futuris.api.routers.forecasts import router as forecasts_router
 from futuris.api.routers.friday import router as friday_router
 from futuris.api.routers.market import router as market_router
+from futuris.api.routers.market_data import router as market_data_router
 from futuris.api.routers.models import router as models_router
 from futuris.api.routers.predictions import router as predictions_router
 from futuris.api.routers.risk import router as risk_router
-try:
-    from futuris.predict.forecasting_engine import router as forecasting_engine_router
-    from futuris.predict.realtime_event_impact import router as event_impact_router
-    from futuris.predict.ensemble_reconciliation import router as ensemble_recon_router
-    from futuris.predict.predictive_maintenance import router as predictive_maintenance_router
-    from futuris.predict.market_regime_detector import router as market_regime_router
-    from futuris.predict.event_probability_forecaster import router as event_prob_router
-    from futuris.predict.scenario_stress_tester import router as stress_test_router
-    from futuris.predict.prediction_calibration_optimizer import router as calibration_router
-except ModuleNotFoundError:
-    from predict.forecasting_engine import router as forecasting_engine_router
-    from predict.realtime_event_impact import router as event_impact_router
-    from predict.ensemble_reconciliation import router as ensemble_recon_router
-    from predict.predictive_maintenance import router as predictive_maintenance_router
-    from predict.market_regime_detector import router as market_regime_router
-    from predict.event_probability_forecaster import router as event_prob_router
-    from predict.scenario_stress_tester import router as stress_test_router
-    from predict.prediction_calibration_optimizer import router as calibration_router
+# TASK-TRUST-001: the legacy ``predict/*`` routers are UNMOUNTED. Three of
+# them (forecasting_engine, event_probability_forecaster, scenario_stress_
+# tester) generated their values from md5 hashes while looking like real
+# forecasts, and the rest were heuristic duplicates of the real pipeline.
+# They were also mounted with doubled paths (prefix "/api/v1/futuris" plus
+# full paths in their decorators), so they were never reachable at the
+# documented URLs anyway. The real surfaces are: /v1/forecasts + /v1/friday/*
+# (ForecastingPipeline with statsforecast adapters) and the market router
+# below. The modules stay on disk for reference; nothing imports them.
 from futuris.api.routers.scenarios import fan_chart_router
 from futuris.api.routers.scenarios import router as scenarios_router
 from futuris.api.routers.self_status import router as self_status_router
@@ -135,20 +129,21 @@ async def lifespan(_app: FastAPI):
     # The unattended agent loop must actually run: without it nothing refreshes
     # forecasts, sweeps lifecycles or backtests unless a human calls the API.
     scheduler = None
-    scheduler_session = None
     if "pytest" not in sys.modules and settings.SCHEDULER_ENABLED:
         from futuris.infra.scheduler import ForecastScheduler
-        from futuris.storage.repositories import (
-            EventRepository,
-            ForecastRepository,
-            OutcomeRepository,
-        )
+        from futuris.storage import db as storage_db
 
-        scheduler_session = async_session_factory()
+        # TASK-FUT-025: the scheduler no longer runs on one long-lived
+        # shared session. The old code built a single session here and
+        # handed it to every repo, so every job flushed and committed on
+        # it -- the "Session is already flushing" contention behind the
+        # 17:15 / 18:15 scoring, calibration and provider-refresh
+        # failures, and the reason uncommitted writes vanished on any
+        # job's rollback. Each job now opens its own session from the
+        # process-wide factory, resolved at call time so a patched
+        # factory is honoured (B23 in deps.py).
         scheduler = ForecastScheduler(
-            forecast_repo=ForecastRepository(scheduler_session),
-            outcome_repo=OutcomeRepository(scheduler_session),
-            event_repo=EventRepository(scheduler_session),
+            session_factory=lambda: storage_db.async_session_factory(),
             emitter=event_emitter,
         )
         scheduler.start()
@@ -195,8 +190,6 @@ async def lifespan(_app: FastAPI):
     if scheduler is not None:
         await scheduler.shutdown()
     globals()["_running_scheduler"] = None
-    if scheduler_session is not None:
-        await scheduler_session.close()
     for task in background_tasks:
         task.cancel()
     if background_tasks:
@@ -323,14 +316,8 @@ app.include_router(ecosystem_router)
 app.include_router(market_router, prefix="/v1/futuris")
 app.include_router(market_router, prefix="/api/v1/futuris", include_in_schema=False)
 app.include_router(market_router, prefix="/v1/market", include_in_schema=False)
-app.include_router(forecasting_engine_router, prefix="/api/v1/futuris")
-app.include_router(event_impact_router, prefix="/api/v1/futuris")
-app.include_router(ensemble_recon_router, prefix="/api/v1/futuris")
-app.include_router(predictive_maintenance_router, prefix="/api/v1/futuris")
-app.include_router(market_regime_router, prefix="/api/v1/futuris")
-app.include_router(event_prob_router, prefix="/api/v1/futuris")
-app.include_router(stress_test_router, prefix="/api/v1/futuris")
-app.include_router(calibration_router, prefix="/api/v1/futuris")
+app.include_router(market_data_router)
+# (TASK-TRUST-001: legacy predict/* routers unmounted — see the import block note)
 app.include_router(predictions_router)
 app.include_router(self_status_router)
 app.include_router(streaming_router)
@@ -403,7 +390,7 @@ async def execute_task(body: dict):
             ),
         )
     if action_lower in ("status", "health", "ping", "report", "supervision_status"):
-        health = await health_check()
+        health = await _health_payload()
         storage = health.get("storage") or {}
         task_id = str(body.get("task_id") or f"futuris_status_{int(time.time())}")
         return {
@@ -485,21 +472,167 @@ async def root(request: Request) -> Any:
     }
 
 
-@app.head("/health", include_in_schema=False)
-@app.get("/health", tags=["Health"])
-async def health_check() -> dict[str, Any]:
-    """Health check: process liveness and a measured storage verdict."""
+async def _health_payload() -> dict[str, Any]:
+    """Build the /health capability report (REL-004 §2.2, TASK-REL-067 §5).
+
+    ``storage`` is a live check: ``verify_schema()`` opens a real
+    connection and inspects the live schema on every call (§6 Q6 — no
+    caching). ``forecasting`` runs a bounded in-process GARCH model probe;
+    in production, its state also reflects whether configured inputs are
+    synthetic or have been verified by a live source probe. Storage readiness
+    is never used as evidence of forecasting ability.
+    """
     from futuris.storage.db import verify_schema
 
+    observed_at = datetime.now(UTC).isoformat()
     storage = await verify_schema()
+    ready = bool(storage.get("ready"))
+    expected = storage.get("expected") or 0
+    present = storage.get("present") or 0
+    missing = storage.get("missing") or []
+    if ready:
+        storage_cap: dict[str, Any] = {
+            "state": "ok",
+            "evidence": f"live schema inspection: {present}/{expected} required tables present",
+            "checked_at": observed_at,
+        }
+        database_dep: dict[str, Any] = {
+            "state": "ok",
+            "evidence": "live round-trip (schema inspection over a fresh connection) + all required tables present",
+        }
+    else:
+        detail = "DATABASE_UNREACHABLE" if storage.get("error") else "SCHEMA_INCOMPLETE"
+        if detail == "DATABASE_UNREACHABLE":
+            evidence = "live schema inspection failed to connect"
+        else:
+            evidence = (
+                f"live schema inspection: {present}/{expected} required tables present; "
+                f"missing: {', '.join(str(m) for m in missing)}"
+            )
+        storage_cap = {
+            "state": "unavailable",
+            "evidence": evidence,
+            "checked_at": observed_at,
+            "detail": detail,
+        }
+        database_dep = {
+            "state": "unavailable",
+            "evidence": evidence,
+            "detail": detail,
+        }
+    forecasting_cap = _probe_forecasting_capability(observed_at)
+    forecasting_cap = _apply_production_input_status(forecasting_cap, observed_at)
+    capabilities: dict[str, Any] = {
+        "storage": storage_cap,
+        "forecasting": forecasting_cap,
+    }
+    dependencies: dict[str, Any] = {"database": database_dep}
+    required_ok = all(cap["state"] == "ok" for cap in capabilities.values()) and all(
+        dep["state"] == "ok" for dep in dependencies.values()
+    )
     return {
-        "status": "ok" if storage["ready"] else "degraded",
+        "status": "ok" if required_ok else "degraded",
         "service": "futuris",
-        "evidence_class": "process_liveness",
-        "observed_at": datetime.now(UTC).isoformat(),
+        "agent": "futuris",
+        "evidence_class": "capability_report",
+        "observed_at": observed_at,
         "version": __version__,
+        "capabilities": capabilities,
+        "dependencies": dependencies,
         "storage": storage,
     }
+
+
+def _apply_production_input_status(
+    forecasting_cap: dict[str, Any], checked_at: str
+) -> dict[str, Any]:
+    """Do not call forecasting production-ready when its configured inputs are unverified.
+
+    The local model probe is deliberately deterministic and proves only that the
+    model code can fit and predict. Production readiness also depends on the
+    scheduler's telemetry source. A synthetic source is disabled and degraded;
+    configured remote sources remain unknown until a live data probe exists.
+    """
+    from futuris.infra.config import settings
+    from futuris.upgrade.safe_config import is_production_environment
+
+    if not is_production_environment(settings.APP_ENV):
+        return forecasting_cap
+    if forecasting_cap.get("state") != "ok":
+        return forecasting_cap
+
+    source = settings.FUTURIS_TELEMETRY_SOURCE
+    if source == "synthetic":
+        detail = "SYNTHETIC_SOURCE_DISABLED"
+        evidence = (
+            "local model fit passed, but the configured general telemetry source is synthetic "
+            "and disabled in production; targets without a dedicated verified source are "
+            "unavailable"
+        )
+        state = "degraded"
+    else:
+        detail = "LIVE_INPUTS_UNVERIFIED"
+        evidence = (
+            f"local model fit passed; configured telemetry source '{source}' has no live "
+            "data probe, so real-world forecast inputs remain unverified"
+        )
+        state = "unknown"
+    return {
+        "state": state,
+        "detail": detail,
+        "evidence": evidence,
+        "checked_at": checked_at,
+    }
+
+
+def _probe_forecasting_capability(checked_at: str) -> dict[str, Any]:
+    """Run a tiny local model fit/predict check without external side effects.
+
+    The GARCH adapter takes its documented short-history path for this
+    four-point sample, avoiding iterative optimization. Imports are local so
+    application startup does not pay model initialization cost. Failures
+    expose only the exception type.
+    """
+    try:
+        import pandas as pd
+
+        from futuris.models.volatility_forecaster import GARCHVolatilityModelAdapter
+
+        as_of = datetime(2024, 1, 4, tzinfo=UTC)
+        timestamps = pd.date_range(end=as_of, periods=4, freq="D")
+        history = pd.DataFrame(index=timestamps)
+        values = pd.Series([1.0, 2.0, 3.0, 4.0], index=timestamps)
+        prediction = GARCHVolatilityModelAdapter().fit(history, values, as_of).predict(horizon=1)
+        forecast = prediction.point_forecast
+        if len(forecast) != 1 or not all(math.isfinite(float(value)) for value in forecast):
+            raise ValueError("model returned an empty or non-finite forecast")
+    except Exception as exc:
+        error_type = type(exc).__name__
+        logger.warning("forecasting health probe failed (%s)", error_type)
+        return {
+            "state": "unavailable",
+            "evidence": f"bounded local GARCH fit/predict failed ({error_type})",
+            "checked_at": checked_at,
+            "detail": "FORECAST_PROBE_FAILED",
+        }
+
+    return {
+        "state": "ok",
+        "evidence": "local GARCH model fit 4 deterministic points and produced 1 finite forecast",
+        "checked_at": checked_at,
+        "detail": "LOCAL_MODEL_PROBE_OK",
+    }
+
+
+@app.head("/health", include_in_schema=False)
+@app.get("/health", tags=["Health"])
+async def health_check() -> JSONResponse:
+    """Health check: capability report — 200 iff ok, else 503 (§2.2 rule 2)."""
+    payload = await _health_payload()
+    return JSONResponse(
+        status_code=200 if payload["status"] == "ok" else 503,
+        content=payload,
+    )
 
 
 @app.head("/ready", include_in_schema=False)
@@ -545,7 +678,7 @@ async def readiness_check() -> JSONResponse:
                 "service": "futuris",
                 "database": "disconnected",
                 "database_backend": str(engine.dialect.name) if hasattr(engine, "dialect") else "unconfigured",
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": type(exc).__name__,
                 "observed_at": datetime.now(UTC).isoformat(),
             },
         )
@@ -558,6 +691,13 @@ async def service_status() -> dict[str, Any]:
 
     from futuris.infra.cache import forecast_cache
     from futuris.infra.resilience import peer_circuits
+    from futuris.storage.db import verify_schema
+
+    # TASK-OBS-003: /status previously reported a constant "healthy" and a
+    # hardcoded port 8000 while production binds 8004 — the status verdict
+    # now comes from the same measured storage check /health uses, and the
+    # port from the same PORT env the server launcher binds.
+    storage = await verify_schema()
 
     uptime = round(time.time() - _START_TIME, 2)
     memory_info: dict[str, Any] = {}
@@ -574,12 +714,13 @@ async def service_status() -> dict[str, Any]:
         memory_info = {"note": "process telemetry active"}
 
     return {
-        "status": "healthy",
+        "status": "healthy" if storage["ready"] else "degraded",
         "service": "futuris",
         "role": "Temporal Modeling, Scenario Simulation & Predictive Intelligence",
         "version": __version__,
         "environment": settings.APP_ENV,
-        "port": 8000,
+        "port": int(os.getenv("PORT", "8000")),
+        "storage": storage,
         "uptime_seconds": uptime,
         "observed_at": datetime.now(UTC).isoformat(),
         "memory": memory_info,
@@ -611,7 +752,16 @@ async def quick_forecast(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     engine = ForecastEngine()
     as_of = datetime.now(UTC)
 
-    forecasts = await engine.orchestrate(target=target, as_of=as_of, horizon=h_delta)
+    from futuris.models.adapters import StatsForecastUnavailableError
+
+    try:
+        forecasts = await engine.orchestrate(target=target, as_of=as_of, horizon=h_delta)
+    except StatsForecastUnavailableError as exc:
+        # TASK-REL-018: explicit degradation, never a mock flat-line.
+        raise HTTPException(
+            status_code=503,
+            detail=f"statsforecast_unavailable: no forecast was computed. {exc}",
+        ) from exc
     f = forecasts[0]
     async with async_session_factory() as session:
         f_repo = ForecastRepository(session)
@@ -626,6 +776,13 @@ async def quick_forecast(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
     else:
         ev_val = str(ev_class) if ev_class else "synthetic"
     is_live = ev_val == "live" or ev_class == EvidenceClass.LIVE
+
+    # TASK-FUT-008: plain-language presentation — the range gets its actual
+    # 90% level, the model label gets an honest method name (no statsforecast
+    # claim while the backend is not installed), and calibration is stated
+    # as measured or unmeasured.
+    from futuris.models.adapters import STATSFORECAST_AVAILABLE
+    from futuris.presentation.uncertainty import forecast_presentation
 
     result = {
         "forecast_id": str(f.forecast_id),
@@ -645,6 +802,19 @@ async def quick_forecast(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
         "evidence_class": ev_val,
         "evidence_source": getattr(f, "evidence_source", None),
         "input_telemetry_verified": is_live,
+        "presentation": forecast_presentation(
+            target=f.target,
+            horizon=f.horizon,
+            prediction=float(f.prediction),
+            range_lower=float(f.range_lower),
+            range_upper=float(f.range_upper),
+            probability=f.probability,
+            confidence=f.confidence,
+            model_version=f.model_version,
+            calibration_metrics=getattr(f, "calibration_metrics", None),
+            evidence_class=ev_val,
+            statsforecast_available=STATSFORECAST_AVAILABLE,
+        ),
         "prediction_is_not_authorization": True,
         "executable_commands": [],
     }
@@ -678,23 +848,43 @@ async def quick_simulate(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
             except Exception:
                 base = None
         if not base:
-            recent = await f_repo.list_recent(limit=1)
+            # TASK-FUT-002: ForecastRepository has no list_recent method --
+            # this fallback (and /trends below) 500'd on AttributeError.
+            # list_filtered is the repository's paginated listing.
+            recent = await f_repo.list_filtered(limit=1)
             base = recent[0] if recent else None
         if not base:
             engine = ForecastEngine()
-            forecasts = await engine.orchestrate(
-                target=str(body.get("target") or "service:checkout:capacity_exceedance_24h"),
-                as_of=datetime.now(UTC),
-                horizon=timedelta(hours=24),
-            )
+            from futuris.models.adapters import StatsForecastUnavailableError
+
+            try:
+                forecasts = await engine.orchestrate(
+                    target=str(body.get("target") or "service:checkout:capacity_exceedance_24h"),
+                    as_of=datetime.now(UTC),
+                    horizon=timedelta(hours=24),
+                )
+            except StatsForecastUnavailableError as exc:
+                # TASK-REL-018: explicit degradation, never a mock flat-line.
+                raise HTTPException(
+                    status_code=503,
+                    detail=f"statsforecast_unavailable: no forecast was computed. {exc}",
+                ) from exc
             base = forecasts[0]
             await f_repo.create(base)
             await session.commit()
 
         name = str(body.get("name") or "Operational Stress Simulation")
-        overrides = body.get("assumption_overrides") or {
+        overrides_raw = body.get("assumption_overrides") or {
             "demand_multiplier": 1.4,
             "capacity_multiplier": 0.8,
+        }
+        # The dependency graph keys overrides by node name ("demand",
+        # "capacity"); accept the "*_multiplier" spellings by translating
+        # them -- passed through raw, they matched no node and the default
+        # stress simulation silently perturbed nothing.
+        overrides = {
+            (key[: -len("_multiplier")] if key.endswith("_multiplier") else key): float(value)
+            for key, value in overrides_raw.items()
         }
         spec = ScenarioSpec(
             spec_id=uuid4(),
@@ -706,15 +896,58 @@ async def quick_simulate(body: dict[str, Any] = Body(...)) -> dict[str, Any]:
             rationale=str(body.get("rationale") or "Counterfactual simulation request"),
         )
         scenario_engine = ScenarioEngine(scenario_repo=s_repo)
-        res = await scenario_engine.run_scenario(base_forecast=base, spec=spec)
+        # Deterministic linear propagation for the quick surface: the
+        # result is hand-checkable against the graph arithmetic, unlike a
+        # seeded Monte Carlo mean.
+        res = await scenario_engine.run_scenario(
+            base_forecast=base, spec=spec, use_monte_carlo=False
+        )
+        comparison = scenario_engine.compare(base, [res])
+        # TASK-FUT-002: ScenarioResult carries perturbed_values, not the
+        # perturbed_prediction / perturbed_probability / divergence
+        # attributes this surface used to read -- every call with a base
+        # forecast 500'd on AttributeError. The perturbed prediction is the
+        # demand node of the ops graph (the base forecast's prediction IS
+        # the graph's base demand). The scenario engine does not recompute
+        # a probability, so none is reported.
+        perturbed_prediction = float(res.perturbed_values.get("demand", base.prediction))
+        delta_absolute = perturbed_prediction - base.prediction
+        delta_percentage = (
+            (delta_absolute / base.prediction) * 100.0 if base.prediction else 0.0
+        )
+        ev_class = getattr(base, "evidence_class", None)
+        ev_val = ev_class.value if hasattr(ev_class, "value") else str(ev_class or "synthetic")
+        # TASK-FUT-008: name the horizon and the actual method (deterministic
+        # linear propagation — no distribution, no spread) in plain language.
+        from futuris.presentation.uncertainty import scenario_presentation
+
         return {
-            "scenario_id": str(res.spec.spec_id),
+            "scenario_id": str(res.scenario_id),
             "base_forecast_id": str(base.forecast_id),
             "name": res.spec.name,
-            "perturbed_prediction": round(float(res.perturbed_prediction), 4),
-            "perturbed_probability": res.perturbed_probability,
-            "divergence": res.divergence,
+            "horizon": str(base.horizon),
+            "presentation": scenario_presentation(
+                horizon=base.horizon,
+                base_prediction=float(base.prediction),
+                divergent_prediction=perturbed_prediction,
+                delta_pct=delta_percentage,
+                monte_carlo=False,
+            ),
+            "perturbed_prediction": round(perturbed_prediction, 4),
+            "perturbed_probability": None,
+            "probability_status": "not_recomputed_by_scenario_engine",
+            "divergence": {
+                "delta_absolute": round(delta_absolute, 4),
+                "delta_percentage": round(delta_percentage, 4),
+                "variable_matrix": comparison.variable_matrix,
+                "divergence_ranking": comparison.divergence_ranking,
+            },
             "perturbed_values": res.perturbed_values,
+            # A scenario is a transform of its base forecast: the base
+            # forecast's provenance travels with the result.
+            "evidence_class": ev_val,
+            "evidence_source": getattr(base, "evidence_source", None),
+            "input_telemetry_verified": ev_val == "live",
             "prediction_is_not_authorization": True,
             "executable_commands": [],
         }
@@ -736,21 +969,58 @@ async def quick_trends(limit: int = 10) -> dict[str, Any]:
 
     async with async_session_factory() as session:
         f_repo = ForecastRepository(session)
-        recent = await f_repo.list_recent(limit=limit)
-        trends = [
-            {
-                "forecast_id": str(f.forecast_id),
-                "target": f.target,
-                "prediction": round(float(f.prediction), 4),
-                "range_lower": round(float(f.range_lower), 4),
-                "range_upper": round(float(f.range_upper), 4),
-                "probability": f.probability,
-                "confidence": f.confidence.value,
-                "created_at": f.created_at.isoformat() if f.created_at else None,
-                "status": f.status.value,
-            }
-            for f in recent
-        ]
+        # TASK-FUT-002: list_filtered replaces the nonexistent list_recent
+        # (see quick_simulate); the surface 500'd on every call.
+        recent = await f_repo.list_filtered(limit=limit)
+        # TASK-FUT-008: trend rows previously carried no horizon, no model
+        # and no range level — a bare prediction with a confidence label.
+        from futuris.models.adapters import STATSFORECAST_AVAILABLE
+        from futuris.presentation.uncertainty import forecast_presentation
+
+        trends = []
+        for f in recent:
+            ev_class = getattr(f, "evidence_class", None)
+            ev_val = (
+                ev_class.value
+                if hasattr(ev_class, "value")
+                else str(ev_class or "synthetic")
+            )
+            trends.append(
+                {
+                    "forecast_id": str(f.forecast_id),
+                    "target": f.target,
+                    "prediction": round(float(f.prediction), 4),
+                    "range_lower": round(float(f.range_lower), 4),
+                    "range_upper": round(float(f.range_upper), 4),
+                    "probability": f.probability,
+                    "confidence": f.confidence.value,
+                    "model": f.model_version,
+                    "presentation": forecast_presentation(
+                        target=f.target,
+                        horizon=f.horizon,
+                        prediction=float(f.prediction),
+                        range_lower=float(f.range_lower),
+                        range_upper=float(f.range_upper),
+                        probability=f.probability,
+                        confidence=f.confidence,
+                        model_version=f.model_version,
+                        calibration_metrics=getattr(f, "calibration_metrics", None),
+                        evidence_class=ev_val,
+                        statsforecast_available=STATSFORECAST_AVAILABLE,
+                    ),
+                    # TASK-FUT-002: the domain Forecast has no created_at
+                    # attribute (this line raised AttributeError on any
+                    # non-empty result); as_of is the generation timestamp.
+                    "created_at": f.as_of.isoformat() if f.as_of else None,
+                    "status": f.status.value,
+                    # TASK-FUT-002: this surface dropped the stored
+                    # provenance entirely, so a synthetic-backed forecast
+                    # was indistinguishable from a live one here.
+                    "evidence_class": ev_val,
+                    "evidence_source": getattr(f, "evidence_source", None),
+                    "input_telemetry_verified": ev_val == "live",
+                }
+            )
         result = {
             "status": "ok",
             "count": len(trends),

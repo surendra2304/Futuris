@@ -76,6 +76,35 @@ async def test_intelx_unavailable_returns_no_invented_research():
     }
 
 
+@pytest.mark.asyncio
+async def test_intelx_structured_context_summary_interpolates_domain_and_counts():
+    """Structured IntelX context must produce a readable, target-specific summary."""
+    async def _handler(_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "research_findings": [{"finding": "Retail demand is accelerating"}],
+                "exogenous_signals": [{"direction": "positive", "magnitude": 0.7}],
+            },
+        )
+
+    injector = IntelXContextInjector(
+        base_url="http://intelx.local",
+        api_key="intelx_key",
+        transport=httpx.MockTransport(_handler),
+    )
+
+    reports = await injector.fetch_recent_research(
+        "retail:checkout_volume", as_of=datetime(2026, 9, 1, tzinfo=UTC)
+    )
+
+    assert len(reports) == 1
+    assert reports[0].summary == (
+        "IntelX context for retail:checkout_volume: 1 findings, 1 signals."
+    )
+    assert reports[0].key_findings == ["Retail demand is accelerating"]
+
+
 def test_ai_universe_model_enhancement_and_narrative():
     """Verify AI-Universe model enhancer adjusts confidence intervals and formats narrative."""
     enhancer = AIUniverseModelEnhancer()

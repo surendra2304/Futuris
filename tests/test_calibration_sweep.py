@@ -185,6 +185,7 @@ async def test_stream_risk_pulse_job_broadcasts_fan_chart_and_risk(monkeypatch) 
                 "side": "LONG",
                 "size": 1.0,
                 "current_price": 68000.0,
+                "price_observed_at": datetime.now(UTC).isoformat(),
                 "margin": 6800.0,
                 "unrealized_pnl": 500.0,
             }],

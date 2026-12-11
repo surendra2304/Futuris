@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { useParams, Link } from 'react-router-dom';
 import { fetchForecastById } from '../api/client';
 import { Forecast } from '../api/types';
+import { confidenceExplanation } from '../utils/confidence';
 import { ArrowLeft, CheckCircle, ShieldAlert, Activity, Cpu, Calendar, Clock, RefreshCw } from 'lucide-react';
 
 export const ForecastDetailPage: React.FC = () => {
@@ -219,14 +220,14 @@ export const ForecastDetailPage: React.FC = () => {
           <p className="text-xs text-indigo-700 mt-1">{getPlainExplanation(forecast.target, probPct)}</p>
         </div>
 
-        <div className="bg-emerald-50 p-5 rounded-lg border border-emerald-200">
+        <div className="bg-slate-50 p-5 rounded-lg border border-slate-200">
           <div className="flex items-center justify-between">
-            <span className="text-xs font-semibold text-emerald-900 uppercase tracking-wider">Meta-Confidence</span>
-            <CheckCircle className="w-4 h-4 text-emerald-600" />
+            <span className="text-xs font-semibold text-slate-900 uppercase tracking-wider">Model Confidence</span>
+            <CheckCircle className="w-4 h-4 text-slate-500" />
           </div>
-          <div className="text-3xl font-extrabold text-emerald-950 mt-2 uppercase">{forecast.confidence}</div>
-          <p className="text-xs text-emerald-700 mt-1">
-            Independent calibration metric: Model shows high empirical historical reliability across FRIDAY Universe.
+          <div className="text-3xl font-extrabold text-slate-950 mt-2 uppercase">{forecast.confidence}</div>
+          <p className="text-xs text-slate-600 mt-1">
+            {confidenceExplanation(forecast.confidence)}
           </p>
         </div>
       </div>
